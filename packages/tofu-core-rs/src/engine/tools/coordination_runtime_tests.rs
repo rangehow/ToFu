@@ -7474,68 +7474,49 @@ mod track_c_overhaul_tests {
     }
 
     #[test]
-    fn two_tier_landing_falls_back_to_integration_ref_on_dirty_canonical_and_next_worker_branches_off_it(
-    ) {
+    fn direct_landing_carries_forward_disjoint_edits_and_refuses_overlapping_without_divergent_ref()
+    {
         let tmp = tempfile::tempdir().unwrap();
-        let repo = tmp.path().join("repo");
-        let data_root = tmp.path().join("data");
-        std::fs::create_dir_all(&data_root).unwrap();
+        let (repo, data) = (tmp.path().join("repo"), tmp.path().join("data"));
+        std::fs::create_dir_all(&data).unwrap();
         let base_sha = init_git_repo(&repo);
+        let mk_wt = |id| {
+            prepare_worker_workspace_from_ref(&repo, Some(&data), id, true, false, None).unwrap()
+        };
 
-        // Worker 1 edits README.md and adds w1.txt in an isolated worktree.
-        let (ws1, branch1, _) = prepare_worker_workspace_from_ref(
-            &repo,
-            Some(&data_root),
-            "asgn-w1",
-            true,
-            false,
-            None,
-        )
-        .unwrap();
-        let b1 = branch1.unwrap();
+        let (ws1, b1, _) = mk_wt("asgn-w1");
         std::fs::write(ws1.join("README.md"), "worker 1 readme\n").unwrap();
         std::fs::write(ws1.join("w1.txt"), "hello from w1\n").unwrap();
         git_in(&ws1, &["add", "."]);
         git_in(&ws1, &["commit", "-m", "w1 commit"]);
-
-        // Canonical checkout has a dirty overlapping edit on README.md!
         std::fs::write(repo.join("README.md"), "human dirty edit\n").unwrap();
 
-        let outcome = land_worker_branch(&repo, &b1, "asgn-w1", "worker-asgn-w1", 7)
-            .expect("dirty canonical checkout must fall back cleanly to integration ref");
-        assert!(outcome.landed, "{outcome:?}");
-        assert_eq!(outcome.landed_tier, "integration_ref");
+        let err = land_worker_branch(&repo, &b1.unwrap(), "asgn-w1", "worker-asgn-w1", 7)
+            .expect_err("overlapping edit must refuse");
+        assert_eq!(err.error, "merge_failed");
+        assert!(err.detail.contains("local edits overlap"));
+        assert!(err.detail.contains("README.md"));
+        assert_eq!(git_in(&repo, &["rev-parse", "HEAD"]), base_sha);
+        assert!(!repo.join(".git/tofu-merge-queue.json").exists());
+        let int_ref = "refs/heads/tofu/integration/main";
+        assert!(git_output(&repo, &["rev-parse", "--verify", int_ref]).is_err());
+
+        let (ws2, b2, base2) = mk_wt("asgn-w2");
+        assert_eq!(base2.as_deref(), Some(base_sha.as_str()));
+        std::fs::write(ws2.join("w2.txt"), "hello from w2\n").unwrap();
+        git_in(&ws2, &["add", "."]);
+        git_in(&ws2, &["commit", "-m", "w2 commit"]);
+
+        let out = land_worker_branch(&repo, &b2.unwrap(), "asgn-w2", "worker-asgn-w2", 7).unwrap();
+        assert!(out.landed && out.landed_tier == "canonical" && out.canonical_synced);
+        assert_eq!(out.integration_ref, None);
         assert_eq!(
-            outcome.integration_ref.as_deref(),
-            Some("refs/heads/tofu/integration/main")
-        );
-        assert!(!outcome.canonical_synced);
-        assert_eq!(
-            outcome.canonical_overlap_paths,
-            vec!["README.md".to_owned()]
+            std::fs::read_to_string(repo.join("w2.txt")).unwrap(),
+            "hello from w2\n"
         );
         assert_eq!(
             std::fs::read_to_string(repo.join("README.md")).unwrap(),
-            "human dirty edit\n",
-            "canonical dirty file must remain untouched"
-        );
-        assert_eq!(git_in(&repo, &["rev-parse", "HEAD"]), base_sha);
-
-        // Next worker with base_ref=None automatically branches off the ahead integration tip!
-        let (ws2, _, base2) = prepare_worker_workspace_from_ref(
-            &repo,
-            Some(&data_root),
-            "asgn-w2",
-            true,
-            false,
-            None,
-        )
-        .unwrap();
-        assert_eq!(base2, outcome.landed_sha);
-        assert_eq!(
-            std::fs::read_to_string(ws2.join("w1.txt")).unwrap(),
-            "hello from w1\n",
-            "wave 2 worker must see wave 1's integration-landed changes"
+            "human dirty edit\n"
         );
     }
 

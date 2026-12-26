@@ -21,7 +21,7 @@ const USAGE: &str = "\
 tofu-project-cli — pure-Rust project landing, workspace folder preparation, landing-queue, and deterministic delivery CLI
 
 USAGE:
-  tofu-project-cli land <BRANCH> [--into <CHECKOUT>] [--resolution-dir <DIRECTORY>] [--skip-verify]
+  tofu-project-cli land <BRANCH> [--into <CHECKOUT>] [--resolution-dir <DIRECTORY>] [--verify] [--skip-verify]
   tofu-project-cli prepare-landing <BRANCH> --resolution-dir <NEW_DIRECTORY> [--into <CHECKOUT>]
   tofu-project-cli prepare-folder <PATH> [--apply | --hash] [--nested-projects shared|versioned] [--shared-folder <DIRECTORY>]
   tofu-project-cli recover-landing [--into <CHECKOUT>]
@@ -54,6 +54,7 @@ fn run_landing(args: &[String]) -> Result<bool, String> {
     };
     let mut checkout = None;
     let mut resolution = None;
+    let mut verify = false;
     let mut skip_verify = false;
     let mut idx = 0usize;
     while idx < remaining.len() {
@@ -79,6 +80,10 @@ fn run_landing(args: &[String]) -> Result<bool, String> {
                 }
                 idx += 2;
             }
+            "--verify" if command == "land" => {
+                verify = true;
+                idx += 1;
+            }
             "--skip-verify" if command == "land" => {
                 skip_verify = true;
                 idx += 1;
@@ -90,6 +95,7 @@ fn run_landing(args: &[String]) -> Result<bool, String> {
         checkout.map_or_else(|| env::current_dir().map_err(|error| error.to_string()), Ok)?;
     let environment = env::vars().collect();
     let land_options = publication::LandOptions {
+        verify,
         verify_cmd: None,
         skip_verify,
     };

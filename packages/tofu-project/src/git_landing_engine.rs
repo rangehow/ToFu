@@ -22,12 +22,11 @@ use crate::git_lanes_engine;
 use crate::insertion_conflicts;
 use crate::landing_core::{cl_check_staged, cl_parse_changes};
 use crate::landing_ops_core::{
-    bl_classify_merge_tree, bl_conflict_advice, bl_conflict_plan, bl_has_conflict_triplet,
-    bl_merge_conflict_advice, bl_sanity_candidates, cl_apply_steps, cl_classify_step, cl_entry_of,
-    cl_filter_plan_changes, cl_finish_generated_steps, cl_index_records, cl_parse_ls_tree_entries,
-    cl_read_current,
+    bl_classify_merge_tree, bl_conflict_advice, bl_conflict_plan, cl_classify_step, cl_entry_of,
+    cl_filter_plan_changes, cl_index_records, cl_read_current,
 };
-use crate::workspace_meta::{wt_has_main_checkout, wt_main_worktree, wt_worktree_with_branch};
+pub(crate) use crate::tempdir_guard::TempDirGuard;
+use crate::workspace_meta::wt_worktree_with_branch;
 
 #[path = "git_landing_publication.rs"]
 pub mod publication;
@@ -45,48 +44,9 @@ const IN_PROGRESS_MARKERS: &[&str] = &[
     "BISECT_LOG",
 ];
 
-const OVERLAP_ADVICE: &str =
-    "Uncommitted edits in the checkout belong to another writer. Rerun after that \
-work is committed, or bring the checkout's current version of each file into \
-the worktree branch, resolve, commit there, and rerun.";
-
 const APPEND_ONLY_ATTRIBUTE: &str = "tofu-append-only";
 
 // ── Temp directory RAII guard ────────────────────────────────────────────────
-
-pub(crate) struct TempDirGuard(PathBuf);
-
-impl TempDirGuard {
-    pub(crate) fn new(prefix: &str) -> ProjectResult<Self> {
-        let base = std::env::temp_dir();
-        let pid = std::process::id();
-        for _ in 0..64 {
-            let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-            let candidate = base.join(format!("{prefix}{pid}-{seq}"));
-            match crate::fs_compat::create_dir_private(&candidate) {
-                Ok(()) => return Ok(Self(candidate)),
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(e) => {
-                    return Err(ProjectError::os(format!(
-                        "failed to create temp dir {}: {e}",
-                        candidate.display()
-                    )));
-                }
-            }
-        }
-        Err(ProjectError::os("failed to allocate temporary directory"))
-    }
-
-    pub(crate) fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
 
@@ -276,15 +236,6 @@ pub(crate) fn bl_common_dir(start: &Path, env: &HashMap<String, String>) -> Proj
     Ok(fs::canonicalize(&joined).unwrap_or(joined))
 }
 
-fn bl_worktree_of(
-    top: &Path,
-    git_ref: &str,
-    env: &HashMap<String, String>,
-) -> ProjectResult<Option<String>> {
-    let common = bl_common_dir(top, env)?;
-    wt_worktree_with_branch(&common.to_string_lossy(), git_ref)
-}
-
 fn bl_all_generated(
     top: &Path,
     paths: &[String],
@@ -307,13 +258,6 @@ fn bl_all_generated(
 // 1. Generated Integration pure-Rust registry & matchers
 // ═════════════════════════════════════════════════════════════════════════════
 
-const I18N_OUTPUTS: &[&str] = &[
-    "frontend/src/i18n/contract.generated.ts",
-    "frontend/src/i18n/languages.generated.ts",
-    "frontend/src/i18n/generated",
-];
-const RUNTIME_OUTPUT: &str = "frontend/src/runtime/app-runtime.js";
-const STYLE_OUTPUTS: &[&str] = &["static/styles.css"];
 const VITE_GRAPH_ROOT: &str = "static/vite";
 
 const GENERATORS: &[(&str, &[&str])] = &[
@@ -380,48 +324,6 @@ const OUTPUT_PATTERNS: &[(&str, &[&str])] = &[
     ),
 ];
 
-const CONFLICT_GENERATORS: &[(&str, &[&str])] =
-    &[("vite", &["scripts/gen_vite_conflict_outputs.mjs"])];
-
-const CONFLICT_INPUT_ROOTS: &[(&str, &[&str])] = &[(
-    "vite",
-    &[
-        "frontend",
-        "scripts",
-        "contracts",
-        "static/vendor",
-        "index.html",
-        "vite.config.mjs",
-        "package.json",
-        "package-lock.json",
-        "tsconfig.json",
-    ],
-)];
-
-const CONFLICT_OUTPUT_PATTERNS: &[(&str, &[&str])] = &[
-    (
-        "vite",
-        &[
-            "static/vite/manifest.json",
-            "static/vite/previous-manifest.json",
-            "static/vite/assets/*",
-        ],
-    ),
-    (
-        "tofudb_contract",
-        &[
-            "packages/tofu-db/src/generated_paper_build.rs",
-            "packages/tofu-db/src/generated_tofudb_ir.rs",
-            "packages/tofu-db/src/generated_conversation_search.rs",
-            "lib/storage_authority_sql/native_worker_clock/generated_clock_contract.h",
-        ],
-    ),
-    (
-        "storage_v2",
-        &["packages/tofu-contracts/src/generated_storage_v2.rs"],
-    ),
-];
-
 fn fnmatchcase_simple(text: &str, pattern: &str) -> bool {
     let t: Vec<char> = text.chars().collect();
     let p: Vec<char> = pattern.chars().collect();
@@ -472,14 +374,9 @@ pub fn gi_vite_graph_path(path: &str) -> bool {
             && path.as_bytes().get(VITE_GRAPH_ROOT.len()) == Some(&b'/'))
 }
 
-pub fn gi_conflict_output_family(path: &str) -> Option<&'static str> {
-    gi_output_family(path).or_else(|| match_family(path, CONFLICT_OUTPUT_PATTERNS))
-}
-
 fn gi_scripts(family: &str) -> Option<&'static [&'static str]> {
     GENERATORS
         .iter()
-        .chain(CONFLICT_GENERATORS.iter())
         .find(|(k, _)| *k == family)
         .map(|(_, v)| *v)
 }
@@ -487,7 +384,6 @@ fn gi_scripts(family: &str) -> Option<&'static [&'static str]> {
 fn gi_patterns(family: &str) -> Option<&'static [&'static str]> {
     OUTPUT_PATTERNS
         .iter()
-        .chain(CONFLICT_OUTPUT_PATTERNS.iter())
         .find(|(k, _)| *k == family)
         .map(|(_, v)| *v)
 }
@@ -495,7 +391,6 @@ fn gi_patterns(family: &str) -> Option<&'static [&'static str]> {
 fn gi_input_roots(family: &str) -> Option<&'static [&'static str]> {
     INPUT_ROOTS
         .iter()
-        .chain(CONFLICT_INPUT_ROOTS.iter())
         .find(|(k, _)| *k == family)
         .map(|(_, v)| *v)
 }
@@ -552,24 +447,6 @@ pub fn gi_family_roots(families: &[String]) -> ProjectResult<Vec<String>> {
     Ok(roots.into_iter().collect())
 }
 
-pub fn gi_classify_conflicts(paths: &[String]) -> Option<(Vec<String>, Vec<String>)> {
-    let mut selected = BTreeSet::new();
-    let mut previews = Vec::new();
-    for path in paths {
-        if let Some(fam) = gi_conflict_output_family(path) {
-            selected.insert(fam.to_owned());
-        } else if path.starts_with("designs/")
-            && path.contains("/previews/")
-            && path.ends_with(".png")
-        {
-            previews.push(path.clone());
-        } else {
-            return None;
-        }
-    }
-    Some((selected.into_iter().collect(), previews))
-}
-
 pub fn gi_command(family: &str, check: bool, _python_exe: &str) -> ProjectResult<Vec<String>> {
     let scripts = gi_scripts(family)
         .ok_or_else(|| ProjectError::key(format!("unknown generated family: {family}")))?;
@@ -579,60 +456,6 @@ pub fn gi_command(family: &str, check: bool, _python_exe: &str) -> ProjectResult
         script.to_owned(),
         if check { "--check" } else { "--write" }.to_owned(),
     ])
-}
-
-pub fn gi_catalog() -> Value {
-    let pairs = |items: &[(&str, &[&str])]| -> Value {
-        let mut m = Map::new();
-        for (k, v) in items {
-            m.insert((*k).to_owned(), json!(v));
-        }
-        Value::Object(m)
-    };
-    json!({
-        "I18N_OUTPUTS": I18N_OUTPUTS,
-        "RUNTIME_OUTPUT": RUNTIME_OUTPUT,
-        "STYLE_OUTPUTS": STYLE_OUTPUTS,
-        "VITE_GRAPH_ROOT": VITE_GRAPH_ROOT,
-        "GENERATORS": pairs(GENERATORS),
-        "INPUT_ROOTS": pairs(INPUT_ROOTS),
-        "OUTPUT_PATTERNS": pairs(OUTPUT_PATTERNS),
-        "CONFLICT_GENERATORS": pairs(CONFLICT_GENERATORS),
-        "CONFLICT_INPUT_ROOTS": pairs(CONFLICT_INPUT_ROOTS),
-        "CONFLICT_OUTPUT_PATTERNS": pairs(CONFLICT_OUTPUT_PATTERNS),
-    })
-}
-
-pub fn gi_parse_ls_tree_records(
-    entries_stdout: &str,
-    conflicts: &[String],
-) -> ProjectResult<String> {
-    let unique_count: HashSet<&str> = conflicts.iter().map(String::as_str).collect();
-    let mut records = Vec::new();
-    for entry in entries_stdout.split('\0') {
-        let Some((meta, path)) = entry.split_once('\t') else {
-            continue;
-        };
-        let parts: Vec<&str> = meta.split_whitespace().collect();
-        if parts.len() != 3 {
-            return Err(ProjectError::runtime(format!(
-                "Unsupported generated entry: {path}"
-            )));
-        }
-        let (mode, kind, oid) = (parts[0], parts[1], parts[2]);
-        if kind != "blob" || !matches!(mode, "100644" | "100755" | "120000") {
-            return Err(ProjectError::runtime(format!(
-                "Unsupported generated entry: {path}"
-            )));
-        }
-        records.push(format!("{mode} {oid}\t{path}\0"));
-    }
-    if records.len() != unique_count.len() {
-        return Err(ProjectError::runtime(
-            "Task generated-output selection is incomplete",
-        ));
-    }
-    Ok(records.concat())
 }
 
 // ═════════════════════════════════════════════════════════════════════════════
@@ -837,423 +660,6 @@ fn cl_untracked_rust(
     res.sort();
     res.dedup();
     Ok(res)
-}
-
-pub fn cl_tree_files_rust(
-    top: &Path,
-    revision: &str,
-    roots: &[String],
-    env: &HashMap<String, String>,
-) -> ProjectResult<Value> {
-    let mut args = vec!["ls-tree", "-r", "-z", revision, "--"];
-    for r in roots {
-        args.push(r.as_str());
-    }
-    let ls_out = cl_git(top, &args, env, &[], None, true)?.stdout_str();
-    let parsed = cl_parse_ls_tree_entries(&ls_out);
-    if !parsed.get("ok").and_then(Value::as_bool).unwrap_or(false) {
-        return Ok(json!({
-            "ok": false,
-            "reason": parsed.get("reason").and_then(Value::as_str).unwrap_or(""),
-            "paths": parsed.get("paths").cloned().unwrap_or_else(|| json!([])),
-        }));
-    }
-    let rows = parsed
-        .get("entries")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    let mut entries = Map::new();
-    let mut keys = Vec::with_capacity(rows.len());
-    let mut oids_stdin = String::new();
-    for r in &rows {
-        let path = r.get("path").and_then(Value::as_str).unwrap_or("");
-        let mode = r.get("mode").and_then(Value::as_str).unwrap_or("");
-        let oid = r.get("oid").and_then(Value::as_str).unwrap_or("");
-        entries.insert(path.to_owned(), json!({"mode": mode, "oid": oid}));
-        keys.push(path.to_owned());
-        oids_stdin.push_str(oid);
-        oids_stdin.push('\n');
-    }
-    if rows.is_empty() {
-        return Ok(json!({
-            "ok": true,
-            "entries": Value::Object(entries),
-            "files_b64": {},
-        }));
-    }
-    let raw = cl_git(
-        top,
-        &["cat-file", "--batch"],
-        env,
-        &[],
-        Some(oids_stdin.as_bytes()),
-        true,
-    )?
-    .stdout;
-    let decoded = parse_cat_file_batch_raw_b64(&raw, &keys)?;
-    Ok(json!({
-        "ok": true,
-        "entries": Value::Object(entries),
-        "files_b64": decoded,
-    }))
-}
-
-fn parse_cat_file_batch_raw_b64(raw: &[u8], keys: &[String]) -> ProjectResult<Value> {
-    let mut out = Map::new();
-    let mut offset = 0usize;
-    for key in keys {
-        let Some(nl_rel) = raw[offset..].iter().position(|&b| b == b'\n') else {
-            return Err(ProjectError::value("truncated cat-file --batch output"));
-        };
-        let end = offset + nl_rel;
-        let header = std::str::from_utf8(&raw[offset..end]).unwrap_or("");
-        let size: usize = header
-            .split_whitespace()
-            .nth(2)
-            .and_then(|s| s.parse().ok())
-            .ok_or_else(|| ProjectError::value("invalid cat-file header size"))?;
-        let data_start = end + 1;
-        let data_end = data_start + size;
-        if data_end > raw.len() {
-            return Err(ProjectError::value("truncated cat-file blob payload"));
-        }
-        out.insert(
-            key.clone(),
-            Value::String(encode_b64(&raw[data_start..data_end])),
-        );
-        offset = (data_end + 1).min(raw.len());
-    }
-    Ok(Value::Object(out))
-}
-
-pub fn cl_generated_tree_rust(
-    top: &str,
-    tree: &str,
-    outputs_b64: &Map<String, Value>,
-    old_outputs_modes: &HashMap<String, String>,
-    env: &HashMap<String, String>,
-) -> ProjectResult<String> {
-    let top_p = Path::new(top);
-    let tmp = TempDirGuard::new("git-land-index-")?;
-    let idx = tmp.path().join("index");
-    let idx_s = idx.to_string_lossy().into_owned();
-    let extra = [("GIT_INDEX_FILE", idx_s.as_str())];
-    let mut all_paths: BTreeSet<&str> = BTreeSet::new();
-    for k in old_outputs_modes.keys() {
-        all_paths.insert(k.as_str());
-    }
-    for k in outputs_b64.keys() {
-        all_paths.insert(k.as_str());
-    }
-    let to_hash: Vec<(&str, &str)> = all_paths
-        .iter()
-        .filter_map(|&path| {
-            outputs_b64
-                .get(path)
-                .and_then(Value::as_str)
-                .map(|b64| (path, b64))
-        })
-        .collect();
-
-    let (read_tree_res, hashed_oids_res) = std::thread::scope(|s| {
-        let h_read_tree = s.spawn(|| cl_git(top_p, &["read-tree", tree], env, &extra, None, true));
-        let hashed: ProjectResult<Vec<String>> = if to_hash.is_empty() {
-            Ok(Vec::new())
-        } else {
-            let blob_dir = tmp.path().join("blobs");
-            let can_batch = fs::create_dir(&blob_dir)
-                .ok()
-                .and_then(|()| blob_dir.to_str())
-                .is_some_and(|dir_s| !dir_s.contains('\n') && !dir_s.contains('\r'));
-            if can_batch {
-                let mut stdin_paths = String::with_capacity(to_hash.len() * 64);
-                let mut write_err: Option<ProjectError> = None;
-                for (i, (_, b64_val)) in to_hash.iter().enumerate() {
-                    let bytes = match decode_b64(b64_val) {
-                        Ok(b) => b,
-                        Err(e) => {
-                            write_err = Some(e);
-                            break;
-                        }
-                    };
-                    let file_path = blob_dir.join(i.to_string());
-                    if let Err(e) = fs::write(&file_path, &bytes) {
-                        write_err = Some(ProjectError::os(format!(
-                            "failed to write temp blob {}: {e}",
-                            file_path.display()
-                        )));
-                        break;
-                    }
-                    stdin_paths.push_str(&file_path.to_string_lossy());
-                    stdin_paths.push('\n');
-                }
-                if let Some(err) = write_err {
-                    Err(err)
-                } else {
-                    cl_git(
-                        top_p,
-                        &["hash-object", "-w", "--no-filters", "--stdin-paths"],
-                        env,
-                        &[],
-                        Some(stdin_paths.as_bytes()),
-                        true,
-                    )
-                    .and_then(|out| {
-                        let oids: Vec<String> = out
-                            .stdout_str()
-                            .lines()
-                            .map(|l| l.trim().to_owned())
-                            .filter(|l| !l.is_empty())
-                            .collect();
-                        if oids.len() != to_hash.len() {
-                            Err(ProjectError::value(format!(
-                                "git hash-object returned {} oids for {} blobs",
-                                oids.len(),
-                                to_hash.len()
-                            )))
-                        } else {
-                            Ok(oids)
-                        }
-                    })
-                }
-            } else {
-                let mut oids = Vec::with_capacity(to_hash.len());
-                let mut err: Option<ProjectError> = None;
-                for (_, b64_val) in &to_hash {
-                    match decode_b64(b64_val).and_then(|bytes| {
-                        cl_git(
-                            top_p,
-                            &["hash-object", "-w", "--stdin"],
-                            env,
-                            &[],
-                            Some(&bytes),
-                            true,
-                        )
-                    }) {
-                        Ok(out) => oids.push(out.stdout_str().trim().to_owned()),
-                        Err(e) => {
-                            err = Some(e);
-                            break;
-                        }
-                    }
-                }
-                match err {
-                    Some(e) => Err(e),
-                    None => Ok(oids),
-                }
-            }
-        };
-        let rt = h_read_tree
-            .join()
-            .unwrap_or_else(|_| Err(ProjectError::os("read-tree worker panicked")));
-        (rt, hashed)
-    });
-    read_tree_res?;
-    let hashed_oids = hashed_oids_res?;
-    let mut oid_iter = hashed_oids.into_iter();
-    let zero = "0".repeat(tree.len());
-    let mut records = String::new();
-    for path in all_paths {
-        if outputs_b64.get(path).and_then(Value::as_str).is_some() {
-            let oid = oid_iter
-                .next()
-                .ok_or_else(|| ProjectError::value("missing hashed blob oid"))?;
-            let mode = old_outputs_modes
-                .get(path)
-                .map(String::as_str)
-                .unwrap_or("100644");
-            records.push_str(&format!("{mode} {oid}\t{path}\0"));
-        } else {
-            records.push_str(&format!("0 {zero}\t{path}\0"));
-        }
-    }
-    if !records.is_empty() {
-        cl_git(
-            top_p,
-            &["update-index", "-z", "--index-info"],
-            env,
-            &extra,
-            Some(records.as_bytes()),
-            true,
-        )?;
-    }
-    Ok(cl_git(top_p, &["write-tree"], env, &extra, None, true)?
-        .stdout_str()
-        .trim()
-        .to_owned())
-}
-
-pub fn cl_prepare_generated_rust(
-    top: &str,
-    head: &str,
-    tree: &str,
-    env: &HashMap<String, String>,
-) -> ProjectResult<Value> {
-    let top_p = Path::new(top);
-    let diff_out = cl_git(
-        top_p,
-        &[
-            "diff",
-            "--raw",
-            "-z",
-            "--no-renames",
-            "--no-abbrev",
-            "--no-ext-diff",
-            head,
-            tree,
-        ],
-        env,
-        &[],
-        None,
-        true,
-    )?
-    .stdout_str();
-    let changes = cl_parse_changes(&diff_out);
-    let changed_paths: Vec<String> = changes
-        .iter()
-        .filter_map(|row| {
-            row.as_array()
-                .and_then(|a| a.first())
-                .and_then(Value::as_str)
-        })
-        .map(str::to_owned)
-        .collect();
-    let families = gi_affected_families(&changed_paths);
-    if families.is_empty() {
-        return Ok(json!({
-            "status": "none",
-            "families": [],
-            "changes": changes,
-        }));
-    }
-    let roots = gi_family_roots(&families)?;
-    let (before_r, merged_r, untracked_r) = std::thread::scope(|s| {
-        let h_before = s.spawn(|| cl_tree_files_rust(top_p, head, &roots, env));
-        let h_merged = s.spawn(|| cl_tree_files_rust(top_p, tree, &roots, env));
-        let untracked = cl_untracked_rust(top_p, &roots, env);
-        let before = h_before
-            .join()
-            .unwrap_or_else(|_| Err(ProjectError::os("before tree_files worker panicked")));
-        let merged = h_merged
-            .join()
-            .unwrap_or_else(|_| Err(ProjectError::os("merged tree_files worker panicked")));
-        (before, merged, untracked)
-    });
-    let before_res = before_r?;
-    if !before_res
-        .get("ok")
-        .and_then(Value::as_bool)
-        .unwrap_or(false)
-    {
-        return Ok(refused_json(
-            before_res
-                .get("reason")
-                .and_then(Value::as_str)
-                .unwrap_or(""),
-            before_res
-                .get("paths")
-                .and_then(Value::as_array)
-                .map(|a| {
-                    a.iter()
-                        .filter_map(Value::as_str)
-                        .map(str::to_owned)
-                        .collect()
-                })
-                .unwrap_or_default(),
-            "",
-        ));
-    }
-    let merged_res = merged_r?;
-    if !merged_res
-        .get("ok")
-        .and_then(Value::as_bool)
-        .unwrap_or(false)
-    {
-        return Ok(refused_json(
-            merged_res
-                .get("reason")
-                .and_then(Value::as_str)
-                .unwrap_or(""),
-            merged_res
-                .get("paths")
-                .and_then(Value::as_array)
-                .map(|a| {
-                    a.iter()
-                        .filter_map(Value::as_str)
-                        .map(str::to_owned)
-                        .collect()
-                })
-                .unwrap_or_default(),
-            "",
-        ));
-    }
-    let untracked = untracked_r?;
-    let mut all_paths = BTreeSet::new();
-    if let Some(m) = before_res.get("files_b64").and_then(Value::as_object) {
-        for k in m.keys() {
-            all_paths.insert(k.clone());
-        }
-    }
-    if let Some(m) = merged_res.get("files_b64").and_then(Value::as_object) {
-        for k in m.keys() {
-            all_paths.insert(k.clone());
-        }
-    }
-    for p in &untracked {
-        all_paths.insert(p.clone());
-    }
-    let ordered_paths: Vec<String> = all_paths.into_iter().collect();
-    let cur_results: Vec<(String, ProjectResult<Value>)> = if ordered_paths.len() <= 1 {
-        ordered_paths
-            .into_iter()
-            .map(|p| {
-                let cur = cl_read_current(top, &p, true);
-                (p, cur)
-            })
-            .collect()
-    } else {
-        std::thread::scope(|s| {
-            let handles: Vec<_> = ordered_paths
-                .iter()
-                .map(|p| {
-                    let path_ref = p.as_str();
-                    s.spawn(move || (path_ref.to_owned(), cl_read_current(top, path_ref, true)))
-                })
-                .collect();
-            handles
-                .into_iter()
-                .map(|h| {
-                    h.join()
-                        .map_err(|_| ProjectError::runtime("cl_read_current worker panicked"))
-                })
-                .collect::<ProjectResult<Vec<_>>>()
-        })?
-    };
-    let mut observed = Map::new();
-    for (path, cur_res) in cur_results {
-        let cur = cur_res?;
-        let kind = cur.get("kind").and_then(Value::as_str).unwrap_or("");
-        if !matches!(kind, "file" | "missing") {
-            return Ok(refused_json(
-                "generated inputs and outputs must be regular files",
-                vec![path],
-                "",
-            ));
-        }
-        observed.insert(path, cur);
-    }
-    Ok(json!({
-        "status": "ok",
-        "families": families,
-        "roots": roots,
-        "before_entries": before_res["entries"],
-        "before_b64": before_res["files_b64"],
-        "merged_entries": merged_res["entries"],
-        "merged_b64": merged_res["files_b64"],
-        "untracked": untracked,
-        "observed": Value::Object(observed),
-    }))
 }
 
 fn cl_smudged_rust(
@@ -2063,135 +1469,6 @@ pub fn cl_plan_steps_rust(
     }))
 }
 
-pub fn cl_smudge_batch_rust(
-    top: &str,
-    items: &[Value],
-    env: &HashMap<String, String>,
-) -> ProjectResult<Value> {
-    let top_p = Path::new(top);
-    let specs: Vec<(&str, &str, &str)> = items
-        .iter()
-        .map(|item| {
-            let path = item.get("path").and_then(Value::as_str).unwrap_or("");
-            let mode = item.get("mode").and_then(Value::as_str).unwrap_or("100644");
-            let oid = item.get("oid").and_then(Value::as_str).unwrap_or("");
-            (path, mode, oid)
-        })
-        .collect();
-    let smudged = cl_smudge_entries_rust(top_p, &specs, env)?;
-    let mut out = Map::with_capacity(specs.len());
-    for ((path, _, _), bytes) in specs.into_iter().zip(smudged) {
-        out.insert(path.to_owned(), Value::String(encode_b64(&bytes)));
-    }
-    Ok(Value::Object(out))
-}
-
-pub fn cl_finish_generated_finalize_rust(
-    top: &str,
-    plan_tree: &str,
-    roots: &[String],
-    output_paths: &[String],
-    observed: &Map<String, Value>,
-    existing_steps: &Map<String, Value>,
-    before_entries: &Map<String, Value>,
-    outputs_b64: &Map<String, Value>,
-    current_b64: &Map<String, Value>,
-    before_b64: &Map<String, Value>,
-    env: &HashMap<String, String>,
-) -> ProjectResult<Value> {
-    let top_p = Path::new(top);
-    let committed_res = cl_tree_files_rust(top_p, plan_tree, roots, env)?;
-    if !committed_res
-        .get("ok")
-        .and_then(Value::as_bool)
-        .unwrap_or(false)
-    {
-        return Ok(refused_json(
-            committed_res
-                .get("reason")
-                .and_then(Value::as_str)
-                .unwrap_or(""),
-            committed_res
-                .get("paths")
-                .and_then(Value::as_array)
-                .map(|a| {
-                    a.iter()
-                        .filter_map(Value::as_str)
-                        .map(str::to_owned)
-                        .collect()
-                })
-                .unwrap_or_default(),
-            "",
-        ));
-    }
-    let committed_entries = committed_res
-        .get("entries")
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default();
-    let committed_b64 = committed_res
-        .get("files_b64")
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default();
-
-    let mut extra_observed = Map::new();
-    let mut observed_meta = Map::new();
-    for path in output_paths {
-        let state = if let Some(obs) = observed.get(path) {
-            obs.clone()
-        } else {
-            let cur = cl_read_current(top, path, true)?;
-            if cur.get("kind").and_then(Value::as_str) != Some("missing") {
-                return Ok(replan_json());
-            }
-            extra_observed.insert(path.clone(), cur.clone());
-            cur
-        };
-        observed_meta.insert(
-            path.clone(),
-            json!({
-                "kind": state.get("kind").cloned().unwrap_or(Value::Null),
-                "executable": state.get("executable").cloned().unwrap_or(Value::Bool(false)),
-            }),
-        );
-    }
-
-    let step_res = cl_finish_generated_steps(
-        output_paths,
-        &observed_meta,
-        existing_steps,
-        before_entries,
-        &committed_entries,
-        outputs_b64,
-        current_b64,
-        &committed_b64,
-        before_b64,
-    );
-    if !step_res.get("ok").and_then(Value::as_bool).unwrap_or(false) {
-        return Ok(refused_json(
-            step_res.get("reason").and_then(Value::as_str).unwrap_or(""),
-            step_res
-                .get("paths")
-                .and_then(Value::as_array)
-                .map(|a| {
-                    a.iter()
-                        .filter_map(Value::as_str)
-                        .map(str::to_owned)
-                        .collect()
-                })
-                .unwrap_or_default(),
-            "",
-        ));
-    }
-    Ok(json!({
-        "status": "ok",
-        "actions": step_res["actions"],
-        "committed_entries": Value::Object(committed_entries),
-        "extra_observed": Value::Object(extra_observed),
-    }))
-}
-
 pub fn cl_revalidate_rust(
     top: &str,
     branch_ref: &str,
@@ -2393,36 +1670,6 @@ pub fn cl_revalidate_rust(
     Ok(json!({ "status": "ok" }))
 }
 
-pub fn cl_prepare_index_and_apply_rust(
-    index_path: &str,
-    top: &str,
-    index_steps: &[Value],
-    apply_steps: &[Value],
-    oid_length: usize,
-    pid: u32,
-    env: &HashMap<String, String>,
-) -> ProjectResult<Value> {
-    let index = Path::new(index_path);
-    if !index.is_file() {
-        return Ok(refused_json(
-            &format!("{index_path} is missing; the checkout has no index to update"),
-            Vec::new(),
-            "",
-        ));
-    }
-    let prepared = prepare_landing_index(index, top, index_steps, oid_length, pid, env)?;
-    if let Err(err) = cl_apply_steps(top, apply_steps, pid) {
-        return Err(landing_err(format!(
-            "writing the merged files failed ({err}); files already written \
-             carry the merge as uncommitted changes, the index and branch are \
-             unchanged"
-        )));
-    }
-    fs::rename(&prepared.0, index)
-        .map_err(|e| landing_err(format!("replacing index failed: {e}")))?;
-    Ok(json!({ "status": "ok" }))
-}
-
 struct PreparedLandingIndex(PathBuf);
 
 impl Drop for PreparedLandingIndex {
@@ -2478,171 +1725,6 @@ fn prepare_landing_index(
 // ═════════════════════════════════════════════════════════════════════════════
 // 4. Branch Landing pure-Rust Git Engine (`w14e_bl_*`)
 // ═════════════════════════════════════════════════════════════════════════════
-
-pub fn bl_resolve_top_and_label_rust(
-    into: Option<&str>,
-    cwd: &str,
-    branch: &str,
-    env: &HashMap<String, String>,
-) -> ProjectResult<Value> {
-    let (top, existing_common): (PathBuf, Option<PathBuf>) = if let Some(into_dir) = into {
-        let out = cl_git(
-            Path::new(into_dir),
-            &["rev-parse", "--show-toplevel"],
-            env,
-            &[],
-            None,
-            true,
-        )?
-        .stdout_str();
-        (PathBuf::from(out.trim()), None)
-    } else {
-        let common = bl_common_dir(Path::new(cwd), env)?;
-        let common_s = common.to_string_lossy();
-        if !wt_has_main_checkout(&common_s) {
-            return Ok(refused_json(
-                "the repository has no main checkout to land into",
-                Vec::new(),
-                "Pass --into CHECKOUT.",
-            ));
-        }
-        let main_wt = PathBuf::from(wt_main_worktree(&common_s));
-        (main_wt, Some(common))
-    };
-    let (source_ref_res, common_res, target_short_res) = std::thread::scope(|s| {
-        let top_ref = &top;
-        let h_src = s.spawn(move || {
-            cl_git(
-                top_ref,
-                &["rev-parse", "--symbolic-full-name", branch],
-                env,
-                &[],
-                None,
-                false,
-            )
-        });
-        let h_common = if existing_common.is_none() {
-            Some(s.spawn(move || bl_common_dir(top_ref, env)))
-        } else {
-            None
-        };
-        let target_short = cl_git(
-            top_ref,
-            &["symbolic-ref", "-q", "--short", "HEAD"],
-            env,
-            &[],
-            None,
-            false,
-        );
-        let src = h_src
-            .join()
-            .unwrap_or_else(|_| Err(ProjectError::os("source_ref worker panicked")));
-        let common = h_common.map(|h| {
-            h.join()
-                .unwrap_or_else(|_| Err(ProjectError::os("common_dir worker panicked")))
-        });
-        (src, common, target_short)
-    });
-    let source_ref = source_ref_res?.stdout_str().trim().to_owned();
-    let is_branch = source_ref.starts_with("refs/heads/");
-    let label = if let Some(stripped) = source_ref.strip_prefix("refs/heads/") {
-        stripped.to_owned()
-    } else {
-        truncate_chars(branch, 12).to_owned()
-    };
-    let common = match existing_common {
-        Some(c) => c,
-        None => common_res.expect("common_dir spawned when into is Some")?,
-    };
-    let worktree = if is_branch {
-        wt_worktree_with_branch(&common.to_string_lossy(), &source_ref)?
-    } else {
-        None
-    };
-    let target_short = target_short_res?.stdout_str().trim().to_owned();
-    Ok(json!({
-        "status": "ok",
-        "top": top.to_string_lossy(),
-        "common": common.to_string_lossy(),
-        "source_ref": source_ref,
-        "is_branch": is_branch,
-        "label": label,
-        "worktree": worktree,
-        "target_short": target_short,
-    }))
-}
-
-pub fn bl_land_now_preflight_rust(
-    top: &str,
-    branch: &str,
-    env: &HashMap<String, String>,
-) -> ProjectResult<Value> {
-    let top_p = Path::new(top);
-    let (branch_res, source_res, common_res) = std::thread::scope(|scope| {
-        let h_branch = scope.spawn(|| {
-            cl_git(
-                top_p,
-                &["symbolic-ref", "-q", "HEAD"],
-                env,
-                &[],
-                None,
-                false,
-            )
-        });
-        let h_source = scope.spawn(|| {
-            cl_git(
-                top_p,
-                &["rev-parse", "--symbolic-full-name", branch],
-                env,
-                &[],
-                None,
-                false,
-            )
-        });
-        let h_common = scope.spawn(|| bl_common_dir(top_p, env));
-        (
-            h_branch
-                .join()
-                .unwrap_or_else(|_| Err(landing_err("symbolic-ref worker panicked"))),
-            h_source
-                .join()
-                .unwrap_or_else(|_| Err(landing_err("rev-parse worker panicked"))),
-            h_common
-                .join()
-                .unwrap_or_else(|_| Err(landing_err("common-dir worker panicked"))),
-        )
-    });
-    let branch_ref = branch_res?.stdout_str().trim().to_owned();
-    if !branch_ref.starts_with("refs/heads/") {
-        return Ok(refused_json(
-            &format!("{top} has no checked-out branch to land on"),
-            Vec::new(),
-            "",
-        ));
-    }
-    let source_ref = source_res?.stdout_str().trim().to_owned();
-    let is_branch = source_ref.starts_with("refs/heads/");
-    let label = if let Some(stripped) = source_ref.strip_prefix("refs/heads/") {
-        stripped.to_owned()
-    } else {
-        truncate_chars(branch, 12).to_owned()
-    };
-    let common = common_res?;
-    let worktree = if is_branch {
-        wt_worktree_with_branch(&common.to_string_lossy(), &source_ref)?
-    } else {
-        None
-    };
-    Ok(json!({
-        "status": "ok",
-        "branch_ref": branch_ref,
-        "target": branch_ref.strip_prefix("refs/heads/").unwrap_or(&branch_ref),
-        "source_ref": source_ref,
-        "is_branch": is_branch,
-        "label": label,
-        "worktree": worktree,
-    }))
-}
 
 /// Coalesced single-wave preflight + validation for publication paths that do
 /// not need a worktree-directory lookup (avoiding scanning hundreds of linked
@@ -2762,70 +1844,6 @@ pub(super) fn bl_land_now_preflight_and_validate_rust(
     }))
 }
 
-pub fn bl_land_now_validate_rust(
-    top: &str,
-    branch: &str,
-    branch_ref: &str,
-    source_ref: &str,
-    env: &HashMap<String, String>,
-) -> ProjectResult<Value> {
-    let top_p = Path::new(top);
-    let (source_res, busy_res, fm_res) = std::thread::scope(|scope| {
-        let h_source = scope.spawn(|| cl_rev(top_p, branch, env));
-        let h_busy = scope.spawn(|| cl_operations_in_progress(top_p, env));
-        let h_fm = scope.spawn(|| {
-            cl_git(
-                top_p,
-                &["config", "--bool", "core.fileMode"],
-                env,
-                &[],
-                None,
-                false,
-            )
-        });
-        (
-            h_source
-                .join()
-                .unwrap_or_else(|_| Err(landing_err("rev-parse worker panicked"))),
-            h_busy
-                .join()
-                .unwrap_or_else(|_| Err(landing_err("operations-in-progress worker panicked"))),
-            h_fm.join()
-                .unwrap_or_else(|_| Err(landing_err("core.fileMode worker panicked"))),
-        )
-    });
-    let source = source_res?;
-    if source.is_empty() {
-        return Ok(refused_json(
-            &format!("'{branch}' does not name a commit"),
-            Vec::new(),
-            "",
-        ));
-    }
-    if source_ref == branch_ref {
-        return Ok(refused_json(
-            &format!("{branch} is the branch checked out in {top}"),
-            Vec::new(),
-            "",
-        ));
-    }
-    let busy = busy_res?;
-    if !busy.is_empty() {
-        return Ok(refused_json(
-            &format!("{top} has an operation in progress ({})", busy.join(", ")),
-            Vec::new(),
-            "Rerun after it finishes.",
-        ));
-    }
-    let fm = fm_res?.stdout_str();
-    let file_mode = fm.trim() != "false";
-    Ok(json!({
-        "status": "ok",
-        "source": source,
-        "file_mode": file_mode,
-    }))
-}
-
 pub fn bl_loop_head_state_rust(
     top: &str,
     branch_ref: &str,
@@ -2928,185 +1946,6 @@ pub fn bl_loop_head_state_rust(
         "status": "ok",
         "head": head,
         "head_tree": head_tree,
-    }))
-}
-
-struct RawBlobBatch {
-    raw: Vec<u8>,
-    ranges: HashMap<String, (usize, usize)>,
-}
-
-impl RawBlobBatch {
-    fn get(&self, oid: &str) -> Option<&[u8]> {
-        let &(start, end) = self.ranges.get(oid)?;
-        Some(&self.raw[start..end])
-    }
-}
-
-fn is_jsonc_path(path: &str) -> bool {
-    path == "tsconfig.json" || path == "pyrightconfig.json" || path.starts_with(".vscode/")
-}
-
-fn blob_defect_check_bytes(path: &str, data: &[u8]) -> Option<String> {
-    if data.contains(&0u8) {
-        return None;
-    }
-    let is_test = path.starts_with("tests/") || path.contains("/tests/");
-    if !is_test && bl_has_conflict_triplet(data) {
-        return Some("unresolved merge conflict markers".to_owned());
-    }
-    if path.ends_with(".py") {
-        if let Err(e) = std::str::from_utf8(data) {
-            return Some(format!("invalid UTF-8: {e}"));
-        }
-    } else if path.ends_with(".json") && !is_jsonc_path(path) {
-        match std::str::from_utf8(data) {
-            Err(e) => return Some(format!("invalid JSON: {e}")),
-            Ok(text) => {
-                if let Err(e) = serde_json::from_str::<Value>(text) {
-                    return Some(format!("invalid JSON: {e}"));
-                }
-            }
-        }
-    }
-    None
-}
-
-pub fn bl_sanity_check_tree_rust(
-    top: &str,
-    head: &str,
-    tree: &str,
-    env: &HashMap<String, String>,
-) -> ProjectResult<Value> {
-    let top_p = Path::new(top);
-    let diff_out = cl_git(
-        top_p,
-        &[
-            "diff",
-            "--raw",
-            "-z",
-            "--no-renames",
-            "--no-abbrev",
-            "--no-ext-diff",
-            head,
-            tree,
-        ],
-        env,
-        &[],
-        None,
-        true,
-    )?
-    .stdout_str();
-    let candidates = bl_sanity_candidates(&diff_out);
-    if candidates.is_empty() {
-        return Ok(json!({ "status": "ok" }));
-    }
-    let read_blobs = |oids: &[String]| -> ProjectResult<RawBlobBatch> {
-        let mut unique = Vec::new();
-        let mut seen = HashSet::new();
-        for o in oids {
-            if !o.is_empty() && seen.insert(o.as_str()) {
-                unique.push(o.as_str());
-            }
-        }
-        if unique.is_empty() {
-            return Ok(RawBlobBatch {
-                raw: Vec::new(),
-                ranges: HashMap::new(),
-            });
-        }
-        let mut stdin_s = String::with_capacity(unique.len() * 41);
-        for o in &unique {
-            stdin_s.push_str(o);
-            stdin_s.push('\n');
-        }
-        let raw = cl_git(
-            top_p,
-            &["cat-file", "--batch"],
-            env,
-            &[],
-            Some(stdin_s.as_bytes()),
-            true,
-        )?
-        .stdout;
-        let mut ranges = HashMap::with_capacity(unique.len());
-        let mut offset = 0usize;
-        for oid in unique {
-            if offset >= raw.len() {
-                break;
-            }
-            let Some(nl_rel) = raw[offset..].iter().position(|&b| b == b'\n') else {
-                break;
-            };
-            let end = offset + nl_rel;
-            let header = String::from_utf8_lossy(&raw[offset..end]);
-            let mut parts = header.split_whitespace();
-            let _obj = parts.next();
-            let kind = parts.next();
-            let size_s = parts.next();
-            offset = end + 1;
-            if kind == Some("blob") {
-                if let Some(Ok(size)) = size_s.map(str::parse::<usize>) {
-                    if offset + size <= raw.len() {
-                        ranges.insert(oid.to_owned(), (offset, offset + size));
-                        offset = (offset + size + 1).min(raw.len());
-                    }
-                }
-            }
-        }
-        Ok(RawBlobBatch { raw, ranges })
-    };
-    let mut parsed_cands: Vec<(String, String, String)> = Vec::with_capacity(candidates.len());
-    let mut new_oids = Vec::with_capacity(candidates.len());
-    for c in &candidates {
-        let Some(a) = c.as_array() else { continue };
-        if a.len() != 3 {
-            continue;
-        }
-        let p = a[0].as_str().unwrap_or("").to_owned();
-        let old_o = a[1].as_str().unwrap_or("").to_owned();
-        let new_o = a[2].as_str().unwrap_or("").to_owned();
-        new_oids.push(new_o.clone());
-        parsed_cands.push((p, old_o, new_o));
-    }
-    let new_blobs = read_blobs(&new_oids)?;
-    let mut broken: Vec<(String, String, String)> = Vec::new();
-    for (path, old_oid, new_oid) in &parsed_cands {
-        let Some(data) = new_blobs.get(new_oid) else {
-            continue;
-        };
-        if let Some(defect) = blob_defect_check_bytes(path, data) {
-            broken.push((path.clone(), old_oid.clone(), defect));
-        }
-    }
-    let mut old_oids_needed: Vec<String> = Vec::new();
-    for (_, old_oid, _) in &broken {
-        if !old_oid.is_empty() {
-            old_oids_needed.push(old_oid.clone());
-        }
-    }
-    let old_blobs = read_blobs(&old_oids_needed)?;
-    let mut newly_broken: Vec<String> = Vec::new();
-    for (path, old_oid, defect) in broken {
-        let already_broken = if let Some(old_data) = old_blobs.get(&old_oid) {
-            blob_defect_check_bytes(&path, old_data).is_some()
-        } else {
-            false
-        };
-        if !already_broken {
-            newly_broken.push(format!("{path}: {defect}"));
-        }
-    }
-    if !newly_broken.is_empty() {
-        return Ok(refused_json(
-            "the merged result failed fast structural checks",
-            newly_broken,
-            "Fix the syntax, JSON, or conflict-marker error in the branch, commit, and rerun.",
-        ));
-    }
-    Ok(json!({
-        "status": "ok",
-        "newly_broken": newly_broken,
     }))
 }
 
@@ -3273,17 +2112,6 @@ pub fn bl_merge_tree_in_memory_rust(
     let unmerged = cl_git(top_p, &["ls-files", "-u", "-z"], env, &extra, None, true)?;
     let conflict_stages =
         crate::radar_queue_core::mq_fingerprint("", &encode_b64(&unmerged.stdout), "");
-    if gi_classify_conflicts(&remaining).is_some() {
-        // Persist private index for Python generated_integration? No — pass partial_tree +
-        // stage_records + remaining paths so Python rebuilds generated outputs in its own temp dir!
-        return Ok(json!({
-            "status": "need_generated",
-            "partial_tree": partial_tree,
-            "stage_records": stage_records,
-            "remaining": remaining,
-            "conflict_stages": conflict_stages,
-        }));
-    }
     let all_gen = bl_all_generated(top_p, &remaining, env)?;
     let advice = bl_conflict_advice(all_gen);
     let mut refusal = refused_json(
@@ -3293,263 +2121,6 @@ pub fn bl_merge_tree_in_memory_rust(
     );
     refusal["conflict_stages"] = json!(conflict_stages);
     Ok(refusal)
-}
-
-pub fn bl_merge_recursive_bases_rust(
-    top: &str,
-    head: &str,
-    source: &str,
-    env: &HashMap<String, String>,
-) -> ProjectResult<Value> {
-    let top_p = Path::new(top);
-    let bases = cl_git(
-        top_p,
-        &["merge-base", "--all", head, source],
-        env,
-        &[],
-        None,
-        false,
-    )?;
-    let out_s = bases.stdout_str();
-    if bases.code == 1 && out_s.trim().is_empty() {
-        return Ok(refused_json(
-            "the branch shares no history with the current branch",
-            Vec::new(),
-            "",
-        ));
-    }
-    if bases.code != 0 {
-        let err = bases.stderr_str();
-        return Err(landing_err(format!(
-            "git merge-base failed: {}",
-            truncate_chars(err.trim(), 800)
-        )));
-    }
-    let list: Vec<String> = out_s.split_whitespace().map(str::to_owned).collect();
-    Ok(json!({ "status": "ok", "bases": list }))
-}
-
-pub fn bl_merge_in_scratch_rust(
-    top: &str,
-    scratch: &str,
-    head: &str,
-    source: &str,
-    bases: &[String],
-    env: &HashMap<String, String>,
-) -> ProjectResult<Value> {
-    let top_p = Path::new(top);
-    let scratch_p = Path::new(scratch);
-    let mut args = vec!["merge-recursive"];
-    for b in bases {
-        args.push(b.as_str());
-    }
-    args.extend(["--", head, source]);
-    let merged = cl_git(scratch_p, &args, env, &[], None, false)?;
-    if merged.code == 0 {
-        let tree = cl_git(scratch_p, &["write-tree"], env, &[], None, true)?
-            .stdout_str()
-            .trim()
-            .to_owned();
-        return Ok(json!({ "status": "ok", "tree": tree }));
-    }
-    if merged.code != 1 {
-        let err = merged.stderr_str();
-        let out = merged.stdout_str();
-        let msg = if !err.is_empty() { err } else { out };
-        return Err(landing_err(format!(
-            "git merge-recursive failed: {}",
-            truncate_chars(msg.trim(), 800)
-        )));
-    }
-    let unmerged = cl_git(scratch_p, &["ls-files", "-u", "-z"], env, &[], None, true)?.stdout_str();
-    let mut path_set: BTreeSet<String> = BTreeSet::new();
-    for entry in unmerged.split('\0') {
-        if let Some((_, p)) = entry.split_once('\t') {
-            path_set.insert(p.to_owned());
-        }
-    }
-    let mut paths: Vec<String> = path_set.into_iter().collect();
-    if !paths.is_empty() {
-        let idx_paths = cl_git_paths(scratch_p, &["index"], env)?;
-        let idx_s = idx_paths[0].to_string_lossy().into_owned();
-        paths = resolve_insertion_conflicts_rust(scratch_p, &paths, &idx_s, env)?;
-        if paths.is_empty() {
-            let tree = cl_git(scratch_p, &["write-tree"], env, &[], None, true)?
-                .stdout_str()
-                .trim()
-                .to_owned();
-            for st in ["AUTO_MERGE", "MERGE_HEAD", "MERGE_MODE", "MERGE_MSG"] {
-                if let Ok(ps) = cl_git_paths(scratch_p, &[st], env) {
-                    let _ = fs::remove_file(&ps[0]);
-                }
-            }
-            return Ok(json!({ "status": "ok", "tree": tree }));
-        }
-    }
-    if !paths.is_empty() && gi_classify_conflicts(&paths).is_some() {
-        return Ok(json!({ "status": "need_generated", "paths": paths }));
-    }
-    let all_gen = !paths.is_empty() && bl_all_generated(top_p, &paths, env)?;
-    let conflict = bl_merge_conflict_advice("", &merged.stdout_str(), all_gen, Some(&paths));
-    Ok(refused_json(
-        "the branch conflicts with the current branch",
-        conflict
-            .get("paths")
-            .and_then(Value::as_array)
-            .map(|a| {
-                a.iter()
-                    .filter_map(Value::as_str)
-                    .map(str::to_owned)
-                    .collect()
-            })
-            .unwrap_or_default(),
-        conflict.get("advice").and_then(Value::as_str).unwrap_or(""),
-    ))
-}
-
-pub fn bl_cleanup_rust(
-    top: &str,
-    source_ref: &str,
-    tip: &str,
-    lane_root: &str,
-    lane_parents: &[String],
-    has_free_space: bool,
-    env: &HashMap<String, String>,
-) -> ProjectResult<Value> {
-    let top_p = Path::new(top);
-    let mut notes = Vec::new();
-    let mut clear_bindings = Vec::new();
-    let name = source_ref.strip_prefix("refs/heads/").unwrap_or(source_ref);
-    let worktree = bl_worktree_of(top_p, source_ref, env)?;
-    let source_tip = cl_rev(top_p, source_ref, env)?;
-    let mut integrated = false;
-    if !source_tip.is_empty() && !bl_is_ancestor(top_p, &source_tip, tip, env)? {
-        integrated = git_lanes_engine::lanes_branch_integrated(top, tip, name, env);
-        if !integrated {
-            notes.push(format!(
-                "kept branch {name}: it has unlanded commits; land it again"
-            ));
-            if let Some(wt) = worktree {
-                notes.push(format!("kept worktree {wt}"));
-            }
-            return Ok(json!({ "notes": notes, "clear_bindings": clear_bindings }));
-        }
-    }
-    if let Some(wt) = worktree {
-        let wt_p = Path::new(&wt);
-        let wt_real = fs::canonicalize(wt_p).unwrap_or_else(|_| wt_p.to_path_buf());
-        let is_lane = wt_real
-            .parent()
-            .map(|p| {
-                let ps = p.to_string_lossy();
-                lane_parents.iter().any(|lp| lp == ps.as_ref())
-            })
-            .unwrap_or(false);
-        if is_lane {
-            clear_bindings.push(wt.clone());
-            let outcome = git_lanes_engine::lanes_retire(
-                top,
-                &wt,
-                tip,
-                lane_root,
-                has_free_space,
-                false,
-                env,
-            )?;
-            if outcome == "kept" {
-                return Ok(json!({
-                    "notes": [
-                        format!("kept lane {wt}: it has uncommitted or untracked files"),
-                        format!("kept branch {name}: its lane remains"),
-                    ],
-                    "clear_bindings": clear_bindings,
-                }));
-            }
-            notes.push(if outcome == "spare" {
-                format!("recycled lane {wt} for the next lane")
-            } else {
-                format!("removed lane {wt}")
-            });
-        } else {
-            let removed = cl_git(top_p, &["worktree", "remove", &wt], env, &[], None, false)?;
-            if removed.code != 0 {
-                return Ok(json!({
-                    "notes": [
-                        format!("kept worktree {wt}: {}", removed.stderr_str().trim()),
-                        format!("kept branch {name}: its worktree remains"),
-                    ],
-                    "clear_bindings": clear_bindings,
-                }));
-            }
-            notes.push(format!("removed worktree {wt}"));
-        }
-    }
-    let del_flag = if integrated { "-D" } else { "-d" };
-    let deleted = cl_git(top_p, &["branch", del_flag, name], env, &[], None, false)?;
-    if deleted.code == 0 {
-        notes.push(format!("deleted branch {name}"));
-        let wip_ref = format!("refs/tofu/lanes/{name}");
-        let _ = cl_git(
-            top_p,
-            &["update-ref", "-d", &wip_ref],
-            env,
-            &[],
-            None,
-            false,
-        );
-    } else {
-        notes.push(format!(
-            "kept branch {name}: {}",
-            deleted.stderr_str().trim()
-        ));
-    }
-    Ok(json!({ "notes": notes, "clear_bindings": clear_bindings }))
-}
-
-pub fn bl_notify_diff_rust(
-    top: &str,
-    head: &str,
-    commit: &str,
-    source_ref: &str,
-    env: &HashMap<String, String>,
-) -> ProjectResult<Value> {
-    let top_p = Path::new(top);
-    let paths_raw = cl_git(
-        top_p,
-        &["diff", "--name-only", "--no-renames", "-z", head, commit],
-        env,
-        &[],
-        None,
-        true,
-    )?
-    .stdout_str();
-    let paths: Vec<String> = paths_raw
-        .split('\0')
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .collect();
-    let range = format!("{head}..{commit}");
-    let subject = cl_git(
-        top_p,
-        &["log", "-1", "--no-merges", "--format=%s", &range],
-        env,
-        &[],
-        None,
-        true,
-    )?
-    .stdout_str()
-    .trim()
-    .to_owned();
-    let landed_root = if !source_ref.is_empty() {
-        bl_worktree_of(top_p, source_ref, env)?
-    } else {
-        None
-    };
-    Ok(json!({
-        "paths": paths,
-        "subject": subject,
-        "landed_root": landed_root,
-    }))
 }
 
 pub fn bl_commit_tree_rust(
@@ -3571,10 +2142,6 @@ pub fn bl_commit_tree_rust(
     .stdout_str()
     .trim()
     .to_owned())
-}
-
-pub fn bl_overlap_advice() -> &'static str {
-    OVERLAP_ADVICE
 }
 
 // ═════════════════════════════════════════════════════════════════════════════
@@ -3842,6 +2409,126 @@ fn rev_list_ahead_count(
 /// `refs/heads/tofu/integration/<slug>` using `git merge-tree --write-tree` and
 /// updates the ref atomically via `git update-ref` CAS, even when the canonical
 /// checkout has overlapping uncommitted edits.
+/// Verify and pin a local worktree branch checkpoint without touching
+/// `tofu-merge-queue.json`.
+///
+/// When `explicit_branch` is `None`, requires a clean worktree with committed
+/// changes; if `HEAD` is detached, pins a local `checkpoint/<owner>` branch at
+/// `HEAD` so the Coordinator's `review_project_work(action="accept", land=true)`
+/// can land it directly via `publication::land`.
+pub fn verify_worktree_checkpoint(
+    workspace: &Path,
+    owner: &str,
+    explicit_branch: Option<&str>,
+    env: &HashMap<String, String>,
+) -> ProjectResult<Value> {
+    let top = resolve_repo_top(workspace, env)?;
+    let top_display = top.display().to_string();
+    if let Some(raw_branch) = explicit_branch.map(str::trim).filter(|s| !s.is_empty()) {
+        if raw_branch.starts_with('-') {
+            return Err(ProjectError::value("expected a branch name or commit"));
+        }
+        let tip = cl_rev(&top, &format!("{raw_branch}^{{commit}}"), env)?;
+        if tip.is_empty() {
+            return Err(landing_err(format!(
+                "'{raw_branch}' does not name a commit in {top_display}"
+            )));
+        }
+        return Ok(json!({
+            "status": "submitted",
+            "state": "ready",
+            "branch": raw_branch,
+            "sourceTip": tip,
+            "commit": tip,
+            "workspace": top_display,
+            "owner": owner,
+        }));
+    }
+
+    let status = cl_git(
+        &top,
+        &["status", "--porcelain=v1", "-z", "--untracked-files=all"],
+        env,
+        &[],
+        None,
+        true,
+    )?;
+    if !status.stdout.is_empty() {
+        let mut dirty_entries = Vec::new();
+        let mut iter = status.stdout.split(|&b| b == 0).filter(|s| !s.is_empty());
+        while let Some(entry) = iter.next() {
+            let text = String::from_utf8_lossy(entry);
+            if text.starts_with('R') || text.starts_with('C') {
+                let _ = iter.next();
+            }
+            dirty_entries.push(text.trim().to_owned());
+        }
+        let shown: Vec<&str> = dirty_entries.iter().take(12).map(String::as_str).collect();
+        let suffix = if dirty_entries.len() > shown.len() {
+            format!(", ... (+{} more)", dirty_entries.len() - shown.len())
+        } else {
+            String::new()
+        };
+        return Err(landing_err(format!(
+            "commit the verified writer changes before submitting the checkpoint (dirty worktree entries ({}): {}{suffix})",
+            dirty_entries.len(),
+            shown.join(", ")
+        )));
+    }
+
+    let tip = cl_rev(&top, "HEAD^{commit}", env)?;
+    if tip.is_empty() {
+        return Err(landing_err(format!(
+            "cannot checkpoint an unborn branch without commits in {top_display}"
+        )));
+    }
+    let sym = cl_git(
+        &top,
+        &["symbolic-ref", "-q", "--short", "HEAD"],
+        env,
+        &[],
+        None,
+        false,
+    )?;
+    let branch = if sym.code == 0 && !sym.stdout_str().trim().is_empty() {
+        sym.stdout_str().trim().to_owned()
+    } else {
+        let sanitized: String = owner
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                    c
+                } else {
+                    '-'
+                }
+            })
+            .collect();
+        let slug = sanitized.trim_matches(['-', '.']);
+        let name = format!(
+            "checkpoint/{}",
+            if slug.is_empty() { "worktree" } else { slug }
+        );
+        cl_git(
+            &top,
+            &["update-ref", &format!("refs/heads/{name}"), &tip],
+            env,
+            &[],
+            None,
+            true,
+        )?;
+        name
+    };
+    Ok(json!({
+        "status": "checkpointed",
+        "state": "ready",
+        "branch": branch,
+        "sourceTip": tip,
+        "commit": tip,
+        "workspace": top_display,
+        "owner": owner,
+    }))
+}
+
 pub fn land_to_integration_ref(
     repo_root: &Path,
     branch_ref: &str,
@@ -3909,10 +2596,18 @@ pub fn land_to_integration_ref_with_env(
                         env,
                     )?
                 } else {
-                    current_int_oid.clone()
+                    return Err(landing_err(
+                        "merge-tree returned ok without a tree OID when syncing HEAD",
+                    ));
                 }
             } else {
-                current_int_oid.clone()
+                let mut refusal = sync_head;
+                if let Some(obj) = refusal.as_object_mut() {
+                    obj.insert("integrationRef".to_owned(), json!(integration_ref));
+                    obj.insert("base".to_owned(), json!(current_int_oid));
+                    obj.insert("canonicalHead".to_owned(), json!(head_oid));
+                }
+                return Ok(refusal);
             }
         };
 
@@ -4063,44 +2758,31 @@ pub fn sync_integration_ref_to_checkout_with_env(
         }));
     }
 
-    let changed_paths = diff_changed_paths(&top, &head_oid, &int_oid, env)?;
-    let dirty_paths = canonical_dirty_paths(&top, env)?;
-    let overlapping_paths: Vec<String> = changed_paths
-        .iter()
-        .filter(|p| dirty_paths.contains(*p))
-        .cloned()
-        .collect();
-    if !overlapping_paths.is_empty() {
-        let conflict = CheckoutConflict {
-            overlapping_paths,
-            integration_ref,
-            ahead_count,
-        };
-        return Ok(json!({
-            "status": "checkout_conflict",
-            "kind": "CheckoutConflict",
-            "integrationRef": conflict.integration_ref,
-            "integrationCommit": int_oid,
-            "canonicalHead": head_oid,
-            "aheadCount": conflict.ahead_count,
-            "overlappingPaths": conflict.overlapping_paths,
-            "canonicalSynced": false,
-        }));
-    }
-
     let short_branch = integration_ref
         .strip_prefix("refs/heads/")
         .unwrap_or(&integration_ref);
     match publication::land(&top, short_branch, env) {
         Ok(receipt) => match receipt.get("status").and_then(Value::as_str) {
-            Some("landed" | "already-merged") => Ok(json!({
-                "status": "synced",
-                "integrationRef": integration_ref,
-                "commit": receipt.get("commit").cloned().unwrap_or_else(|| json!(int_oid)),
-                "aheadCount": 0,
-                "canonicalSynced": true,
-                "receipt": receipt,
-            })),
+            Some("landed" | "already-merged") => {
+                // Clean up the synced integration ref via CAS so it never
+                // lingers or causes future divergence.
+                let _ = cl_git(
+                    &top,
+                    &["update-ref", "-d", &integration_ref, &int_oid],
+                    env,
+                    &[],
+                    None,
+                    false,
+                );
+                Ok(json!({
+                    "status": "synced",
+                    "integrationRef": integration_ref,
+                    "commit": receipt.get("commit").cloned().unwrap_or_else(|| json!(int_oid)),
+                    "aheadCount": 0,
+                    "canonicalSynced": true,
+                    "receipt": receipt,
+                }))
+            }
             Some("refused") => {
                 let reason = receipt
                     .get("reason")
@@ -4118,38 +2800,44 @@ pub fn sync_integration_ref_to_checkout_with_env(
                             .collect()
                     })
                     .unwrap_or_default();
-                let conflict = CheckoutConflict {
-                    overlapping_paths: paths,
-                    integration_ref,
-                    ahead_count,
-                };
-                Ok(json!({
-                    "status": "checkout_conflict",
-                    "kind": "CheckoutConflict",
-                    "integrationRef": conflict.integration_ref,
-                    "integrationCommit": int_oid,
-                    "canonicalHead": head_oid,
-                    "aheadCount": conflict.ahead_count,
-                    "overlappingPaths": conflict.overlapping_paths,
-                    "reason": reason,
-                    "advice": receipt.get("advice").cloned().unwrap_or(Value::Null),
-                    "canonicalSynced": false,
-                }))
+                let is_checkout_conflict = reason.contains("local edits overlap")
+                    || reason.contains("staged changes")
+                    || reason.contains("changes a file into a directory");
+                if is_checkout_conflict {
+                    let conflict = CheckoutConflict {
+                        overlapping_paths: paths,
+                        integration_ref,
+                        ahead_count,
+                    };
+                    Ok(json!({
+                        "status": "checkout_conflict",
+                        "kind": "CheckoutConflict",
+                        "integrationRef": conflict.integration_ref,
+                        "integrationCommit": int_oid,
+                        "canonicalHead": head_oid,
+                        "aheadCount": conflict.ahead_count,
+                        "overlappingPaths": conflict.overlapping_paths,
+                        "reason": reason,
+                        "advice": receipt.get("advice").cloned().unwrap_or(Value::Null),
+                        "canonicalSynced": false,
+                    }))
+                } else {
+                    Ok(json!({
+                        "status": "refused",
+                        "integrationRef": integration_ref,
+                        "integrationCommit": int_oid,
+                        "canonicalHead": head_oid,
+                        "aheadCount": ahead_count,
+                        "overlappingPaths": paths,
+                        "paths": receipt.get("paths").cloned().unwrap_or_else(|| json!([])),
+                        "reason": reason,
+                        "advice": receipt.get("advice").cloned().unwrap_or(Value::Null),
+                        "canonicalSynced": false,
+                    }))
+                }
             }
             _ => Ok(receipt),
         },
-        Err(ProjectError::ToolStale { message, .. })
-        | Err(ProjectError::WorkspaceBusy(message)) => Ok(json!({
-            "status": "checkout_conflict",
-            "kind": "CheckoutConflict",
-            "integrationRef": integration_ref,
-            "integrationCommit": int_oid,
-            "canonicalHead": head_oid,
-            "aheadCount": ahead_count,
-            "overlappingPaths": [],
-            "reason": message,
-            "canonicalSynced": false,
-        })),
         Err(err) => Err(err),
     }
 }
@@ -4441,26 +3129,10 @@ mod tests {
             gi_command("bogus", true, "python3"),
             Err(ProjectError::Key(ref m)) if m.contains("bogus")
         ));
-
-        let classified = gi_classify_conflicts(&[
-            "frontend/src/i18n/contract.generated.ts".into(),
-            "designs/ui/previews/home.png".into(),
-        ])
-        .expect("all paths regenerable or preview");
-        assert_eq!(classified.0, vec!["i18n"]);
-        assert_eq!(classified.1, vec!["designs/ui/previews/home.png"]);
-        assert_eq!(
-            gi_classify_conflicts(&["packages/tofu-project/src/lib.rs".into()]),
-            None
-        );
-
-        let cat = gi_catalog();
-        assert!(cat["GENERATORS"].is_object());
-        assert!(bl_overlap_advice().contains("Uncommitted edits"));
     }
 
     #[test]
-    fn bl_resolve_top_fast_forward_and_in_memory_merge_tree_in_temp_repo() {
+    fn bl_fast_forward_and_in_memory_merge_tree_and_checkpoint_in_temp_repo() {
         let dir = TempDirGuard::new("landing-engine-unit-").unwrap();
         let root = dir.path();
         git_run(root, &["init", "-b", "main"]);
@@ -4477,13 +3149,23 @@ mod tests {
         git_run(root, &["commit", "-m", "feat"]);
         let feat_sha = git_run(root, &["rev-parse", "HEAD"]);
 
-        git_run(root, &["checkout", "main"]);
         let env: HashMap<String, String> = std::env::vars().collect();
-        let top_s = root.to_str().unwrap();
+        // Clean worktree checkpoint returns ready without writing tofu-merge-queue.json
+        let cp = verify_worktree_checkpoint(root, "worker-1", None, &env).unwrap();
+        assert_eq!(cp["status"], "checkpointed");
+        assert_eq!(cp["state"], "ready");
+        assert_eq!(cp["branch"], "feat");
+        assert_eq!(cp["sourceTip"], feat_sha);
+        assert!(!root.join(".git/tofu-merge-queue.json").exists());
 
-        let resolved = bl_resolve_top_and_label_rust(Some(top_s), top_s, "feat", &env).unwrap();
-        assert_eq!(resolved["label"], "feat");
-        assert_eq!(resolved["is_branch"], true);
+        // Dirty worktree checkpoint refuses cleanly naming the dirty path
+        fs::write(root.join("dirty.tmp"), "uncommitted\n").unwrap();
+        let dirty_err = verify_worktree_checkpoint(root, "worker-1", None, &env).unwrap_err();
+        assert!(dirty_err.to_string().contains("dirty.tmp"), "{dirty_err}");
+        fs::remove_file(root.join("dirty.tmp")).unwrap();
+
+        git_run(root, &["checkout", "main"]);
+        let top_s = root.to_str().unwrap();
 
         // main -> feat is fast-forwardable
         let ff = bl_fast_forward_check_rust(top_s, &base_sha, &feat_sha, "refs/heads/main", &env)
@@ -4506,16 +3188,29 @@ mod tests {
         assert_eq!(merged["status"], "ok", "{merged}");
         assert!(merged["tree"].as_str().unwrap().len() == 40);
 
-        // Now create a conflicting branch modifying base.txt on both sides -> conflict detected
+        // Now create a conflicting branch modifying base.txt AND a generated output path
+        // -> must return standard "refused" (never retired Python-era "need_generated").
         git_run(root, &["checkout", "-b", "conflict-b", &base_sha]);
         fs::write(root.join("base.txt"), "branch-edit\n").unwrap();
-        git_run(root, &["add", "base.txt"]);
+        fs::create_dir_all(root.join("frontend/src/i18n")).unwrap();
+        fs::write(
+            root.join("frontend/src/i18n/contract.generated.ts"),
+            "export const v = 'branch';\n",
+        )
+        .unwrap();
+        git_run(root, &["add", "."]);
         git_run(root, &["commit", "-m", "conflict branch"]);
         let conflict_sha = git_run(root, &["rev-parse", "HEAD"]);
 
         git_run(root, &["checkout", "main"]);
         fs::write(root.join("base.txt"), "main-edit\n").unwrap();
-        git_run(root, &["add", "base.txt"]);
+        fs::create_dir_all(root.join("frontend/src/i18n")).unwrap();
+        fs::write(
+            root.join("frontend/src/i18n/contract.generated.ts"),
+            "export const v = 'main';\n",
+        )
+        .unwrap();
+        git_run(root, &["add", "."]);
         git_run(root, &["commit", "-m", "main edit"]);
         let main_conflict_sha = git_run(root, &["rev-parse", "HEAD"]);
 

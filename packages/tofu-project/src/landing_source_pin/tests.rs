@@ -200,7 +200,7 @@ fn verify_accepts_a_repository_without_the_landing_crate() {
 }
 
 #[test]
-fn verify_refuses_when_the_build_checkout_source_moved_on() {
+fn verify_accepts_built_here_when_all_declared_markers_are_present_and_refuses_when_missing() {
     let scratch = checkout(
         "tofu-source-pin-moved-",
         &[(
@@ -209,13 +209,46 @@ fn verify_refuses_when_the_build_checkout_source_moved_on() {
         )],
     );
     let root = scratch.path();
-    // The binary was built here, from a source generation this checkout no
-    // longer has: on 2026-12-12 that binary reproduced the byte-level refusal
-    // merge 7b0483e45 had already removed.
+    // Workspace Cargo.lock changes must not even alter the crate fingerprint.
+    let fp_before = {
+        let paths = source_identity::inputs(root).unwrap();
+        source_identity::fingerprint(root, &paths).unwrap()
+    };
+    std::fs::write(root.join("Cargo.lock"), "version = 4\n# updated\n").unwrap();
+    let fp_after = {
+        let paths = source_identity::inputs(root).unwrap();
+        source_identity::fingerprint(root, &paths).unwrap()
+    };
+    assert_eq!(fp_before, fp_after);
+
+    // When the binary was built from this checkout and source moved on WITHOUT
+    // adding any missing `// landing-fix:` marker (e.g. unrelated module edits
+    // or comments), landing must NOT false-positive `tool-stale`.
     let pin = SourcePin::new(
         "0000000000000000000000000000000000000000000000000000000000000000",
         root.join(source_identity::CRATE),
     );
+    let ok_report = verify(root, &pin).expect("all markers present must succeed");
+    assert_eq!(ok_report["status"], json!("current-markers"));
+    assert_eq!(ok_report["builtFromThisCheckout"], json!(true));
+    assert_eq!(ok_report["missing"], json!([]));
+    assert!(
+        ok_report["checked"][0]["occurrencesInBinary"]
+            .as_u64()
+            .unwrap()
+            > 0
+    );
+
+    // Once a declared landing fix marker IS actually absent from the binary,
+    // `built_here` still refuses with `ToolStale` naming the missing fix.
+    let future = ["tofu", "landing", "moved", "fix8b4e"].concat();
+    std::fs::write(
+        root.join("packages/tofu-project/src/later.rs"),
+        format!(
+            "// landing-fix: deadbeef9 {future}\npub fn later() {{ std::hint::black_box(\"{future}\"); }}\n"
+        ),
+    )
+    .unwrap();
     let error = verify(root, &pin).unwrap_err();
     assert_eq!(error.error_type(), "ToolStale");
     assert!(matches!(error, ProjectError::ToolStale { .. }));
@@ -225,17 +258,13 @@ fn verify_refuses_when_the_build_checkout_source_moved_on() {
         "{text}"
     );
     assert!(text.contains("that source is now"), "{text}");
+    assert!(text.contains(&future), "{text}");
     assert!(text.contains(REBUILD), "{text}");
     let map = error.to_response_map();
     assert_eq!(map["error_type"], json!("ToolStale"));
     assert_eq!(map["rebuild"], json!(REBUILD));
     assert_eq!(map["details"]["builtFromThisCheckout"], json!(true));
-    assert!(
-        map["details"]["checked"][0]["occurrencesInBinary"]
-            .as_u64()
-            .unwrap()
-            > 0
-    );
+    assert_eq!(map["details"]["missing"].as_array().unwrap().len(), 1);
 }
 
 #[test]
@@ -346,7 +375,7 @@ fn single_pass_fingerprint_and_markers_match_independent_scans() {
 }
 
 #[test]
-fn verify_for_operation_accepts_current_and_still_refuses_stale_builds() {
+fn verify_for_operation_accepts_current_and_still_refuses_missing_fix_markers() {
     let root = crate_root()
         .parent()
         .and_then(Path::parent)
@@ -360,12 +389,29 @@ fn verify_for_operation_accepts_current_and_still_refuses_stale_builds() {
         json!(env!("TOFU_PROJECT_SOURCE_FINGERPRINT"))
     );
 
-    // Same checkout with a stale embedded fingerprint must still refuse.
-    let stale_here = SourcePin::new(
+    // Same checkout with an older fingerprint but ALL markers present must succeed
+    // (no false-positive tool-stale on in-process tofu-engine).
+    let older_same_markers = SourcePin::new(
         "0000000000000000000000000000000000000000000000000000000000000000",
         root.join(source_identity::CRATE),
     );
-    let err = verify_for_operation(&root, &stale_here).unwrap_err();
+    let ok_report = verify_for_operation(&root, &older_same_markers).unwrap();
+    assert_eq!(ok_report["status"], json!("current-markers"));
+
+    // A checkout declaring a fix marker missing from this binary must still refuse.
+    let future = ["tofu", "landing", "op", "missing4c2a"].concat();
+    let scratch = checkout(
+        "tofu-source-pin-op-stale-",
+        &[(
+            "later.rs",
+            &format!("// landing-fix: deadbeef8 {future}\npub fn x() {{}}\n"),
+        )],
+    );
+    let stale_here = SourcePin::new(
+        "0000000000000000000000000000000000000000000000000000000000000000",
+        scratch.path().join(source_identity::CRATE),
+    );
+    let err = verify_for_operation(scratch.path(), &stale_here).unwrap_err();
     assert_eq!(err.error_type(), "ToolStale");
 
     // Non-UTF-8 bytes in `occurrences` still count without overlap.

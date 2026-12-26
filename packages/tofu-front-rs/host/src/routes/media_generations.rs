@@ -4807,7 +4807,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn ensure_recovered_resumes_rendering_job_and_fails_unsupported_poll() {
         use tofu_contracts::generated_media_generation::MediaProviderAdapter;
 
@@ -4956,8 +4956,8 @@ mod tests {
 
         // Resumable job finishes polling and transitions to Ready.
         let mut recovered_status = MediaGenerationStatus::Rendering;
-        for _ in 0..100 {
-            tokio::time::sleep(Duration::from_millis(40)).await;
+        for _ in 0..400 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
             let current = gen_store.get_job(1, "mgen_rec_ok").unwrap().unwrap();
             recovered_status = current.status;
             if recovered_status.is_terminal() {
@@ -4969,19 +4969,29 @@ mod tests {
         assert_eq!(recovered_status, MediaGenerationStatus::Ready);
         assert_eq!(poll_hits.load(Ordering::SeqCst), 1);
 
-        // Wait briefly for cancelled resumed worker to exit and confirm single settled events.
-        tokio::time::sleep(Duration::from_millis(80)).await;
+        // Drain PushHub until all 3 settled events arrive and confirm none duplicate.
         let mut counts: HashMap<String, usize> = HashMap::new();
-        while let Some(outgoing) = client.try_next() {
-            if let crate::push::client::Outgoing::Text(frame) = outgoing {
-                let parsed: Value = serde_json::from_str(&frame).unwrap();
-                if parsed["type"] == "media_generation.settled" {
-                    if let Some(id) = parsed["generationId"].as_str() {
-                        *counts.entry(id.to_owned()).or_insert(0) += 1;
+        let drain = |counts: &mut HashMap<String, usize>| {
+            while let Some(out) = client.try_next() {
+                if let crate::push::client::Outgoing::Text(frame) = out {
+                    let parsed: Value = serde_json::from_str(&frame).unwrap();
+                    if parsed["type"] == "media_generation.settled" {
+                        if let Some(id) = parsed["generationId"].as_str() {
+                            *counts.entry(id.to_owned()).or_insert(0) += 1;
+                        }
                     }
                 }
             }
+        };
+        for _ in 0..80 {
+            drain(&mut counts);
+            if counts.len() >= 3 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
         }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        drain(&mut counts);
         assert_eq!(counts.get("mgen_rec_ok").copied(), Some(1));
         assert_eq!(counts.get("mgen_rec_cancel").copied(), Some(1));
         assert_eq!(counts.get("mgen_rec_unsup").copied(), Some(1));

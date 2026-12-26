@@ -281,7 +281,7 @@
     "packages/tofu-front-rs/host/src/routes/logs/aggregates.rs": 2025,
     "packages/tofu-front-rs/host/src/routes/mcp.rs": 2064,
     "packages/tofu-front-rs/host/src/routes/mcp_server.rs": 2086,
-    "packages/tofu-front-rs/host/src/routes/media_generations.rs": 6752,
+    "packages/tofu-front-rs/host/src/routes/media_generations.rs": 6761,
     "packages/tofu-front-rs/host/src/routes/memory/flat_crud.rs": 2999,
     "packages/tofu-front-rs/host/src/routes/mobile.rs": 2746,
     "packages/tofu-front-rs/host/src/routes/mod.rs": 2785,

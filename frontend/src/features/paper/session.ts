@@ -19,6 +19,7 @@ import {
   isInspectableSourceFile,
 } from './project-paper-presenter';
 import { bindProjectManuscript, loadPaperProjects } from './library';
+import { syncPaperPdfViewer } from './revision-cache';
 import { loadSubmissionHub } from './submission-hub-client';
 import { destroyPaperPdfViewer, loadPaperPdf, syncPageNavUI } from './pdf-viewer';
 
@@ -178,12 +179,10 @@ export async function applyProjectPaperHandoff(handoff: ProjectPaperHandoff): Pr
   if (!ms) return;
 
   bindProjectManuscript(ms);
-
-  if (ms.pdf_url) {
-    void loadPaperPdf(ms.pdf_url, { initialPage: handoff.page ?? null });
-  } else {
-    showProjectSourceOnlyLanding(ms);
-  }
+  syncPaperPdfViewer({
+    loadPdf: (url, opts) => loadPaperPdf(url, opts),
+    showSourceOnlyLanding: showProjectSourceOnlyLanding,
+  }, ms, { forceTeardown: true, initialPage: handoff.page ?? null });
   switchPaperTab(handoff.tab ?? 'overview');
   renderPaperWorkbench();
   setPaperMobileView(ms.pdf_url && handoff.page && !handoff.stepId && !validSource ? 'pdf' : 'reader');

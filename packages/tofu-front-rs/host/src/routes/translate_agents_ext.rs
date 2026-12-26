@@ -774,21 +774,14 @@ async fn persist_translation_usage(
     let _ = routes.command("record.put", payload, Some(cmd_id)).await;
 }
 
+#[cfg(test)]
 fn translation_headers(
     target: &ResolvedProviderTarget,
     owner_id: i64,
     tenant: &str,
 ) -> Vec<(String, String)> {
-    let mut headers = target.extra_headers.clone();
-    // Headless translations bypass the compatibility chat request builder.
-    crate::routes::llm_live::apply_session_affinity_headers(
-        &mut headers,
-        target,
-        None,
-        None,
-        Some(&format!("translate:{owner_id}:{tenant}")),
-    );
-    headers
+    HeadlessTextTarget::from_resolved(target, None, &format!("translate:{owner_id}:{tenant}"))
+        .extra_headers
 }
 
 async fn execute_llm_translation_target(
@@ -802,15 +795,11 @@ async fn execute_llm_translation_target(
     let req = HeadlessTextRequest {
         tenant_id: tenant.to_owned(),
         lineage: "translate_chunk".to_owned(),
-        target: HeadlessTextTarget {
-            model_id: target.model_id.clone(),
-            wire_model: target.wire_model.clone(),
-            provider_id: target.provider_id.clone(),
-            base_url: target.base_url.clone(),
-            protocol: target.protocol.clone(),
-            api_key: target.api_key.clone(),
-            extra_headers: translation_headers(target, owner_id, tenant),
-        },
+        target: HeadlessTextTarget::from_resolved(
+            target,
+            None,
+            &format!("translate:{owner_id}:{tenant}"),
+        ),
         system_prompt: Some(sys_prompt.to_owned()),
         messages: vec![json!({ "role": "user", "content": chunk })],
         temperature: Some(0.1),

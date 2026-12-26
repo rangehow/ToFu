@@ -57,7 +57,7 @@ impl<P: ProviderPort> FailoverProviderPort<P> {
                 // Never replay or fail over to another model when upstream
                 // delivery is unknown (body already sent, no response head) or
                 // partial output already streamed — mirrors main-Turn safety.
-                partial_text.is_empty() && !super::provider_wire::is_delivery_unknown_detail(detail)
+                super::delivery_fence::allows_dropped_replay(partial_text, detail)
             }
             ProviderOutcome::RouteUnavailable { .. } => true,
             ProviderOutcome::Internal { detail }

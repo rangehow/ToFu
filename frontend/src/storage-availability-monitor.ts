@@ -13,6 +13,11 @@ import type {
   AvailabilityLogger,
   AvailabilitySchedule,
 } from './availability-monitor-ports';
+import {
+  cleanupConnectivityHostFallback,
+  mountConnectivityBannerFallback,
+} from './connectivity-banner-fallback';
+import { offerFeatureLoadRecovery } from './core/feature-load-recovery';
 
 export interface StorageAvailabilityCopy {
   unavailableTitle(): string;
@@ -161,7 +166,11 @@ export function createStorageAvailabilityMonitor(
     const banner = browserDocument.getElementById(STORAGE_WARNING_ID);
     if (banner) {
       banner.remove();
-      connectivityHostModule?.cleanupConnectivityHostIfEmpty(browserDocument);
+      if (connectivityHostModule) {
+        connectivityHostModule.cleanupConnectivityHostIfEmpty(browserDocument);
+      } else {
+        cleanupConnectivityHostFallback(browserDocument);
+      }
     }
     if ((banner || hadPending) && recovered) {
       ports.log.info(
@@ -234,9 +243,16 @@ export function createStorageAvailabilityMonitor(
         host.mountConnectivityBanner(browserDocument, banner);
       },
       (error: unknown) => {
-        if (seq !== bannerSeq || pendingBanner !== banner) return;
+        if (destroyed || seq !== bannerSeq || pendingBanner !== banner) return;
         pendingBanner = null;
-        ports.log.warn('[StorageAvailability] connectivity banner host load failed', error);
+        if (!browserDocument.getElementById(STORAGE_WARNING_ID)) {
+          mountConnectivityBannerFallback(browserDocument, banner);
+        }
+        ports.log.warn(
+          '[StorageAvailability] connectivity banner host load failed; mounted inline fallback',
+          error,
+        );
+        offerFeatureLoadRecovery('connectivityBanner', error);
       },
     );
   };

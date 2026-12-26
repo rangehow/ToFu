@@ -74,11 +74,22 @@ export function createFeatureLoadRecovery(
     }
   };
 
-  const isModuleLoadFailure = (error: unknown): boolean => {
+  const isDirectModuleLoadFailure = (error: unknown): boolean => {
     if (!(error instanceof Error)) return false;
     const message = typeof error.message === 'string' ? error.message : '';
     return CSS_LOAD_FAILURE_PATTERN.test(message)
       || (error instanceof TypeError && MODULE_LOAD_FAILURE_PATTERN.test(message));
+  };
+
+  const isModuleLoadFailure = (error: unknown): boolean => {
+    const seen = new Set<unknown>();
+    let current: unknown = error;
+    while (current instanceof Error && !seen.has(current)) {
+      if (isDirectModuleLoadFailure(current)) return true;
+      seen.add(current);
+      current = (current as Error & { cause?: unknown }).cause;
+    }
+    return false;
   };
 
   const offerRecovery = (feature: string, error: unknown): void => {

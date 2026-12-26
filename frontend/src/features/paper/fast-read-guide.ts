@@ -18,13 +18,13 @@ import { createButton, createDisclosureSummary } from '../../ui';
 import { featureRegistry } from '../../feature-registry';
 import {
   fetchProjectPaperSourceText,
-  manuscriptPdfRevision,
   resolvePaperAssetUrl,
   type PaperManuscriptOverview,
   type PaperProjectOverview,
   type PaperVisualAsset,
   type ReviewAxis,
 } from './project-overview-client';
+import { manuscriptRevisionKey } from './revision-cache';
 import {
   closeActiveProjectSource,
   getActiveProjectManuscript,
@@ -674,7 +674,7 @@ function renderFiguresGalleryView(
   const showTables = figureFilter === 'all' || figureFilter === 'table';
   const lazy = createLazyVisibilityTrigger(signal);
   const hasPdf = Boolean(ms.pdf_url);
-  const revision = manuscriptPdfRevision(ms);
+  const revision = manuscriptRevisionKey(ms);
   let renderedAny = false;
 
   if (showFigures && figureAssets.length) {

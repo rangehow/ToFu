@@ -206,3 +206,142 @@ test('dense SSE frames scan each input byte a bounded number of times', async ()
   assert.equal(Array.from(new SSELineFramer().feed(bytes)).length, 20000);
   assert.ok(bytes.scanned <= 3 * bytes.length);
 });
+
+test('cross-origin absolute URL strips Authorization header so apiKey never leaks', async () => {
+  const seenAuth = [];
+  const client = new Tofu({
+    baseUrl: 'https://tofu.example',
+    apiKey: 'tofu_live_secret',
+    fetchImpl: async (_url, init) => {
+      seenAuth.push(new Headers(init.headers).get('Authorization'));
+      return new Response(JSON.stringify({ ok: true }), {
+        headers: { 'Content-Type': 'application/json' },
+      });
+    },
+  });
+  await client._json('GET', '/api/v4/capabilities');
+  await client._json('GET', 'https://evil.other/leak');
+  assert.deepEqual(seenAuth, ['Bearer tofu_live_secret', null]);
+});
+
+test('_requestWithRetry never retries TimeoutError or HTTP 501/505', async () => {
+  let timeoutCalls = 0;
+  const timeoutClient = new Tofu({
+    baseUrl: 'https://tofu.test',
+    timeoutMs: 15,
+    fetchImpl: async (_url, { signal }) => {
+      timeoutCalls += 1;
+      return new Promise((_resolve, reject) => {
+        signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+      });
+    },
+  });
+  await assert.rejects(
+    bounded(timeoutClient._jsonWithRetry('GET', '/api/v4/capabilities', {}, 3)),
+    { name: 'TimeoutError' },
+  );
+  assert.equal(timeoutCalls, 1);
+
+  for (const status of [501, 505]) {
+    let calls = 0;
+    const client = new Tofu({
+      baseUrl: 'https://tofu.test',
+      fetchImpl: async () => {
+        calls += 1;
+        return new Response(JSON.stringify({ code: 'not_implemented' }), { status });
+      },
+    });
+    await assert.rejects(
+      client._jsonWithRetry('GET', '/api/v4/capabilities', {}, 3),
+      err => err.status === status && err.retryable === false,
+    );
+    assert.equal(calls, 1);
+  }
+});
+
+test('open SSE stream survives past initial connect timeoutMs and aborts cleanly via caller AbortSignal', async () => {
+  let controllerRef;
+  const aborter = new AbortController();
+  const client = new Tofu({
+    baseUrl: 'https://tofu.test',
+    timeoutMs: 25,
+    fetchImpl: async () => new Response(new ReadableStream({
+      start(controller) {
+        controllerRef = controller;
+        setTimeout(() => {
+          controller.enqueue(new TextEncoder().encode('data: {"type":"delta","text":"alive"}\n\n'));
+        }, 45);
+      },
+    }), { headers: { 'Content-Type': 'text/event-stream' } }),
+  });
+
+  const events = [];
+  await assert.rejects(async () => {
+    for await (const ev of client.conversations.watchEvents({}, { signal: aborter.signal })) {
+      events.push(ev);
+      aborter.abort(new Error('done-watching'));
+    }
+  }, /done-watching/);
+  assert.deepEqual(events, [{ type: 'delta', text: 'alive' }]);
+  assert.ok(controllerRef);
+});
+
+test('TasksAPI.stream uses a single retry loop (no quadratic amplification), preserves cause, and surfaces terminal state on clean EOF', async () => {
+  let streamCalls = 0;
+  const failClient = new Tofu({
+    baseUrl: 'https://tofu.test',
+    fetchImpl: async () => {
+      streamCalls += 1;
+      return new Response(JSON.stringify({ code: 'unavailable' }), { status: 503 });
+    },
+  });
+  await assert.rejects(async () => {
+    for await (const _ev of failClient.tasks.stream('t1', 0, { maxReconnects: 2 })) {}
+  }, err => err.status === 599 && err.cause && err.cause.status === 503);
+  // 1 initial attempt + 2 reconnects = 3 total calls (never (2+1)^2 = 9!)
+  assert.equal(streamCalls, 3);
+
+  const eofClient = new Tofu({
+    baseUrl: 'https://tofu.test',
+    fetchImpl: async (url) => {
+      if (String(url).includes('/stream')) {
+        return new Response('id: 0\ndata: {"type":"delta","text":"hi"}\n\n', {
+          headers: { 'Content-Type': 'text/event-stream' },
+        });
+      }
+      return new Response(JSON.stringify({ id: 't2', status: 'done', result: { answer: 42 }, finished_at: 100 }));
+    },
+  });
+  const got = [];
+  for await (const ev of eofClient.tasks.stream('t2')) got.push(ev);
+  assert.equal(got.length, 2);
+  assert.equal(got[0].type, 'delta');
+  assert.equal(got[1].type, 'done');
+  assert.deepEqual(got[1].result, { answer: 42 });
+  assert.equal(got[1].synthesized, true);
+});
+
+test('Responses SSE terminates immediately on response.completed and response.incomplete', async () => {
+  for (const terminalType of ['response.completed', 'response.incomplete']) {
+    const state = {};
+    const client = new Tofu({
+      baseUrl: 'https://tofu.test',
+      fetchImpl: sseFetch([
+        new TextEncoder().encode(`event: ${terminalType}\ndata: {"type":"${terminalType}","response":{"id":"r1"}}\n\n`),
+        new TextEncoder().encode('data: {"type":"should_not_emit"}\n\n'),
+      ], state),
+    });
+    const out = [];
+    for await (const ev of client.modelRouting.responsesStream({ model: 'gpt-4o', input: 'hi' })) {
+      out.push(ev);
+    }
+    assert.equal(out.length, 1);
+    assert.equal(out[0].type, terminalType);
+    assert.equal(state.cancelled, true);
+  }
+});
+
+test('FetchTransport validates timeoutMs > 0', () => {
+  assert.throws(() => new Tofu({ baseUrl: 'https://tofu.test', timeoutMs: 0 }), RangeError);
+  assert.throws(() => new Tofu({ baseUrl: 'https://tofu.test', timeoutMs: -5 }), RangeError);
+});

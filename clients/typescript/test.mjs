@@ -3,7 +3,12 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 
 import {
+  McpSession,
+  parseRetryAfter,
+  parseSSE,
   requireDesktopApiCompatibility,
+  SSELineFramer,
+  SSEParseError,
   Tofu,
   TofuError,
   VERSION,
@@ -376,7 +381,9 @@ const ecoClient = new Tofu({
     }
     if (parsed.pathname === '/api/v4/conversations/watch-events') {
       return new Response(
-        'id: 1\ndata: {"type":"done","conv_id":"c1"}\n\n',
+        'id: evt-1\ndata: {"type":"done","conv_id":"c1"}\n\n'
+        + 'id: evt-2\ndata: {"type":"error","conv_id":"c2"}\n\n'
+        + 'id: evt-3\ndata: {"type":"waiting_for_user","conv_id":"c3"}\n\n',
         { headers: { 'Content-Type': 'text/event-stream' } },
       );
     }
@@ -386,27 +393,79 @@ const ecoClient = new Tofu({
   },
 });
 
-// Conversations & 5 conv-supervision primitives
-await ecoClient.conversations.snapshot({ status: 'running', limit: 10 });
+// Conversations & 5 conv-supervision primitives (canonical live server wire schema)
+await ecoClient.conversations.snapshot({
+  states: ['running', 'waiting_for_user'],
+  active_only: true,
+  project_path: '/repo',
+  conv_ids: ['conv-1', 'conv-2'],
+  prefix: 'sup',
+  limit: 10,
+});
 assert.equal(ecoCalls.at(-1).path, '/api/v4/conversations/snapshot');
-assert.equal(ecoCalls.at(-1).search, '?status=running&limit=10');
+assert.equal(
+  ecoCalls.at(-1).search,
+  '?project_path=%2Frepo&states=running%2Cwaiting_for_user&conv_ids=conv-1%2Cconv-2&prefix=sup&active_only=true&limit=10',
+);
+// Legacy alias mapping must emit canonical query params, never `status` / `attention_only`.
+await ecoClient.conversations.snapshot({ status: 'running', attention_only: true, limit: 5 });
+assert.equal(ecoCalls.at(-1).search, '?states=running&active_only=true&limit=5');
 
-await ecoClient.conversations.tail('conv-1', { limit: 5 });
+await ecoClient.conversations.tail('conv-1', { turns: 5, include_tool_details: true });
 assert.equal(ecoCalls.at(-1).path, '/api/v4/conversations/conv-1/tail');
+assert.equal(ecoCalls.at(-1).search, '?turns=5&include_tool_details=true');
+await ecoClient.conversations.tail('conv-1', { limit: 3 });
+assert.equal(ecoCalls.at(-1).search, '?turns=3');
 
-await ecoClient.conversations.create({ title: 'New', message: 'hello' });
+await ecoClient.conversations.create({
+  title: 'New',
+  initial_message: 'hello',
+  project_path: '/workspace/p1',
+  caller_conv_id: 'conv-sup',
+  idempotency_key: 'idem-1',
+});
 assert.equal(ecoCalls.at(-1).method, 'POST');
 assert.equal(ecoCalls.at(-1).path, '/api/v4/conversations');
+assert.equal(ecoCalls.at(-1).body.project_path, '/workspace/p1');
+assert.equal(ecoCalls.at(-1).body.initial_message, 'hello');
+await ecoClient.conversations.create({ title: 'Legacy', workspace_path: '/legacy/p2', message: 'hi' });
+assert.equal(ecoCalls.at(-1).body.project_path, '/legacy/p2');
+assert.equal(ecoCalls.at(-1).body.initial_message, 'hi');
+assert.equal('workspace_path' in ecoCalls.at(-1).body, false);
 
 await ecoClient.conversations.intervene('conv-1', { action: 'steer', message: 'focus' });
 assert.equal(ecoCalls.at(-1).path, '/api/v4/conversations/conv-1/intervene');
 assert.equal(ecoCalls.at(-1).body.action, 'steer');
 
-await ecoClient.conversations.createWatch({ conv_ids: ['conv-1'] });
+assert.throws(
+  () => ecoClient.conversations.createWatch({ conv_ids: ['conv-1'] }),
+  /subscriber_conv_id is required/,
+);
+await ecoClient.conversations.createWatch({
+  subscriber_conv_id: 'conv-sup',
+  conv_ids: ['conv-1'],
+  events: ['waiting_for_user', 'completed'],
+  once: false,
+});
 assert.equal(ecoCalls.at(-1).path, '/api/v4/conversations/watches');
+assert.deepEqual(ecoCalls.at(-1).body, {
+  subscriber_conv_id: 'conv-sup',
+  conv_ids: ['conv-1'],
+  events: ['waiting_for_user', 'completed'],
+  once: false,
+});
+// watchEvents MUST use conv_ids/events/once and MUST NOT terminate early on `done`/`error` events!
 const watched = [];
-for await (const ev of ecoClient.conversations.watchEvents()) watched.push(ev);
-assert.equal(watched[0].conv_id, 'c1');
+for await (const ev of ecoClient.conversations.watchEvents({
+  conv_ids: ['c1', 'c2'],
+  events: ['completed', 'failed'],
+  once: false,
+})) {
+  watched.push(ev);
+}
+assert.equal(ecoCalls.at(-1).path, '/api/v4/conversations/watch-events');
+assert.equal(ecoCalls.at(-1).search, '?conv_ids=c1%2Cc2&events=completed%2Cfailed&once=false');
+assert.deepEqual(watched.map(e => e.conv_id), ['c1', 'c2', 'c3']);
 
 // Knowledge, Research, Office, Skills
 await ecoClient.knowledge.search('transformer', { limit: 4 });
@@ -425,10 +484,21 @@ assert.equal(ecoCalls.at(-1).path, '/api/v4/myday/goals');
 
 await ecoClient.skills.list({ project_path: '/repo' });
 assert.equal(ecoCalls.at(-1).path, '/api/v4/skills');
+await ecoClient.skills.setEnv('my-skill', 'API_KEY', 'sk-live');
+assert.equal(ecoCalls.at(-1).method, 'PUT');
+assert.equal(ecoCalls.at(-1).path, '/api/v4/skills/my-skill/env');
+assert.deepEqual(ecoCalls.at(-1).body, { name: 'API_KEY', value: 'sk-live' });
+const beforeBatch = ecoCalls.length;
+await ecoClient.skills.setEnv('my-skill', { FOO: '1', BAR: '2' });
+assert.equal(ecoCalls.length - beforeBatch, 2);
+assert.deepEqual(ecoCalls.slice(beforeBatch).map(c => c.body), [
+  { name: 'FOO', value: '1' },
+  { name: 'BAR', value: '2' },
+]);
 await ecoClient.skills.toggle('my-skill', true);
 assert.equal(ecoCalls.at(-1).path, '/api/v4/skills/my-skill/toggle');
 
-// Webhooks PATCH / test / deliveries & Keys PATCH
+// Webhooks PATCH / test / deliveries & Keys create/PATCH (expires_at, never expires_in_days)
 await ecoClient.webhooks.update('wh_1', { disabled: true });
 assert.equal(ecoCalls.at(-1).method, 'PATCH');
 assert.equal(ecoCalls.at(-1).path, '/api/v4/webhooks/wh_1');
@@ -437,12 +507,26 @@ assert.equal(ecoCalls.at(-1).path, '/api/v4/webhooks/wh_1/test');
 await ecoClient.webhooks.deliveries('wh_1', { limit: 5 });
 assert.equal(ecoCalls.at(-1).path, '/api/v4/webhooks/wh_1/deliveries');
 assert.equal(ecoCalls.at(-1).search, '?limit=5');
-await ecoClient.keys.update('key_1', { rate_limit_rpm: 120 });
+await ecoClient.keys.create({
+  name: 'ci-key',
+  scopes: ['agents:run'],
+  expires_in_days: 7,
+  metadata: { env: 'ci' },
+});
+assert.equal(ecoCalls.at(-1).method, 'POST');
+assert.equal(ecoCalls.at(-1).path, '/api/v4/keys');
+assert.equal('expires_in_days' in ecoCalls.at(-1).body, false);
+assert.equal(typeof ecoCalls.at(-1).body.expires_at, 'number');
+assert.deepEqual(ecoCalls.at(-1).body.metadata, { env: 'ci' });
+await ecoClient.keys.update('key_1', { rate_limit_rpm: 120, expires_at: '2027-01-01T00:00:00Z' });
 assert.equal(ecoCalls.at(-1).method, 'PATCH');
+assert.equal(ecoCalls.at(-1).body.expires_at, Math.floor(Date.parse('2027-01-01T00:00:00Z') / 1000));
 
-// MCP Streamable HTTP session lifecycle
+// MCP Streamable HTTP session lifecycle: VERSION, protocol header, isolated sessions, 204/SSE
 const initRes = await ecoClient.mcp.initialize({ profile: 'search' });
 assert.equal(initRes.protocolVersion, '2025-03-26');
+assert.equal(ecoCalls.at(-1).headers.get('Mcp-Protocol-Version'), '2025-03-26');
+assert.equal(ecoCalls.at(-1).body.params.clientInfo.version, VERSION);
 const toolsRes = await ecoClient.mcp.listRemoteTools();
 assert.equal(ecoCalls.at(-1).headers.get('Mcp-Session-Id'), 'mcp_sess_1');
 assert.equal(toolsRes.tools[0].name, 'web_search');
@@ -451,7 +535,60 @@ await ecoClient.mcp.closeSession();
 assert.equal(ecoCalls.at(-1).method, 'DELETE');
 assert.equal(ecoCalls.at(-1).path, '/mcp');
 
-// Model routing + /v1/models + /v1/responses (blocking & SSE)
+// Scoped McpSession isolates concurrent profiles without cross-talk.
+let mcpSeq = 0;
+const mcpMultiClient = new Tofu({
+  baseUrl: 'https://tofu.example',
+  fetchImpl: async (url, init = {}) => {
+    const parsed = new URL(url);
+    const headers = new Headers(init.headers);
+    const profile = parsed.searchParams.get('profile') || 'default';
+    if (init.method === 'DELETE') return new Response(null, { status: 204 });
+    const rpc = JSON.parse(String(init.body));
+    if (rpc.method === 'notifications/initialized') {
+      return new Response(null, { status: 202 });
+    }
+    if (rpc.method === 'sse/echo') {
+      return new Response(
+        `data: ${JSON.stringify({ jsonrpc: '2.0', id: rpc.id, result: { via: 'sse', sid: headers.get('Mcp-Session-Id') } })}\n\n`,
+        { headers: { 'Content-Type': 'text/event-stream' } },
+      );
+    }
+    const sid = headers.get('Mcp-Session-Id') || `sid_${profile}_${++mcpSeq}`;
+    return new Response(
+      JSON.stringify({ jsonrpc: '2.0', id: rpc.id, result: { profile, seenSid: headers.get('Mcp-Session-Id') } }),
+      { headers: { 'Content-Type': 'application/json', 'Mcp-Session-Id': sid } },
+    );
+  },
+});
+const sessA = mcpMultiClient.mcp.connectSession({ profile: 'memory' });
+const sessB = mcpMultiClient.mcp.connectSession({ profile: 'research' });
+assert.ok(sessA instanceof McpSession);
+await sessA.initialize();
+await sessB.initialize();
+assert.notEqual(sessA.sessionId, sessB.sessionId);
+const resA = await sessA.listTools();
+const resB = await sessB.listTools();
+assert.equal(resA.seenSid, sessA.sessionId);
+assert.equal(resB.seenSid, sessB.sessionId);
+assert.deepEqual(await sessA.rpc('notifications/initialized'), {});
+const sseRpc = await sessA.rpc('sse/echo');
+assert.equal(sseRpc.via, 'sse');
+assert.equal(sseRpc.sid, sessA.sessionId);
+await sessA.close();
+assert.equal(sessA.sessionId, null);
+assert.ok(sessB.sessionId);
+
+// Model routing: catalogStatus, catalogSync, catalog alias, /v1/models, /v1/responses (blocking & SSE)
+await ecoClient.modelRouting.catalogStatus();
+assert.equal(ecoCalls.at(-1).method, 'GET');
+assert.equal(ecoCalls.at(-1).path, '/api/v4/model-routing/catalog/status');
+await ecoClient.modelRouting.catalogSync({ force: true });
+assert.equal(ecoCalls.at(-1).method, 'POST');
+assert.equal(ecoCalls.at(-1).path, '/api/v4/model-routing/catalog/sync');
+await ecoClient.modelRouting.catalog();
+assert.equal(ecoCalls.at(-1).path, '/api/v4/model-routing/catalog/status');
+
 const v1Models = await ecoClient.modelRouting.models();
 assert.equal(v1Models.data[0].id, 'gpt-4o');
 const respObj = await ecoClient.modelRouting.responses({ model: 'gpt-4o', input: 'hi' });
@@ -461,4 +598,105 @@ for await (const ev of ecoClient.modelRouting.responsesStream({ model: 'gpt-4o',
   respEvents.push(ev);
 }
 assert.deepEqual(respEvents.map(e => e.type), ['response.output_text.delta', 'response.completed']);
+
+// AgentsAPI.translateAndWait / paperReportAndWait terminal states & paged event aggregation
+let paperPollCount = 0;
+const waitClient = new Tofu({
+  baseUrl: 'https://tofu.example',
+  fetchImpl: async (url) => {
+    const u = new URL(url);
+    if (u.pathname === '/api/v4/agents/translate') {
+      return success({ task_id: 'tr-aborted' });
+    }
+    if (u.pathname === '/api/v4/agents/translate/poll/tr-aborted') {
+      return success({ status: 'aborted' });
+    }
+    if (u.pathname === '/api/v4/agents/paper/report') {
+      return success({ task_id: 'pr-1' });
+    }
+    if (u.pathname === '/api/v4/agents/paper/report/poll') {
+      paperPollCount += 1;
+      if (paperPollCount === 1) {
+        return success({ status: 'running', next_cursor: 2, events: [{ id: 1 }, { id: 2 }] });
+      }
+      return success({ status: 'done', next_cursor: 3, events: [{ id: 3 }], report: 'final' });
+    }
+    if (u.pathname === '/api/v4/agents/memory/search') {
+      return success({ results: '# Memory\n- item 1', count: 17 });
+    }
+    throw new Error(`unexpected waitClient request: ${u.pathname}`);
+  },
+});
+await assert.rejects(
+  waitClient.agents.translateAndWait({ text: 'hello', pollIntervalMs: 5, timeoutMs: 500 }),
+  err => err instanceof TofuError && err.status === 422 && String(err.body).includes('aborted'),
+);
+const prFinal = await waitClient.agents.paperReportAndWait({
+  paper_text: 'abstract',
+  pollIntervalMs: 5,
+  timeoutMs: 500,
+});
+assert.equal(prFinal.report, 'final');
+assert.deepEqual(prFinal.events, [{ id: 1 }, { id: 2 }, { id: 3 }]);
+const memRes = await waitClient.agents.memorySearch({ query: 'rust' });
+assert.equal(typeof memRes.results, 'string');
+assert.equal(memRes.count, 17);
+
+// RFC 7807 TofuError & HTTP-date Retry-After
+const futureDate = new Date(Date.now() + 12_000).toUTCString();
+const rfcHeaders = new Headers({
+  'Retry-After': futureDate,
+  'X-Request-ID': 'req-hdr-1',
+});
+const rfcErr = new TofuError(429, {
+  type: 'urn:tofu:problem:rate_limited',
+  title: 'Too Many Requests',
+  status: 429,
+  detail: 'Slow down',
+  instance: '/api/v4/agent/run',
+  code: 'rate_limited',
+  requestId: 'req-body-9',
+}, rfcHeaders);
+assert.equal(rfcErr.code, 'rate_limited');
+assert.equal(rfcErr.title, 'Too Many Requests');
+assert.equal(rfcErr.detail, 'Slow down');
+assert.equal(rfcErr.instance, '/api/v4/agent/run');
+assert.equal(rfcErr.requestId, 'req-body-9');
+assert.equal(rfcErr.retryable, true);
+assert.ok(rfcErr.retryAfter !== null && rfcErr.retryAfter > 0 && rfcErr.retryAfter <= 15);
+assert.equal(parseRetryAfter('42'), 42);
+
+// SSELineFramer.flush(), WHATWG whitespace, retry:, id:, and explicit SSEParseError
+const framer = new SSELineFramer();
+assert.deepEqual(Array.from(framer.feed(new TextEncoder().encode('data: {"a":1}'))), []);
+assert.deepEqual(Array.from(framer.flush()), ['data: {"a":1}']);
+
+const seenIds = [];
+const seenRetries = [];
+const wsResp = new Response(
+  'retry: 1500\nid: custom-id-1\ndata: {"text":"  padded  "}\n\n'
+  + 'data:   {"keepLeading":true}\n\n'
+  + 'data: {"tail":true}',
+  { headers: { 'Content-Type': 'text/event-stream' } },
+);
+const parsedWs = [];
+for await (const ev of parseSSE(wsResp, {
+  flushOnEof: true,
+  isTerminal: null,
+  onEventId: id => seenIds.push(id),
+  onRetry: ms => seenRetries.push(ms),
+})) {
+  parsedWs.push(ev);
+}
+assert.deepEqual(seenIds, ['custom-id-1']);
+assert.deepEqual(seenRetries, [1500]);
+assert.deepEqual(parsedWs, [{ text: '  padded  ' }, { keepLeading: true }, { tail: true }]);
+
+const badJsonResp = new Response('data: {not-json}\n\n', {
+  headers: { 'Content-Type': 'text/event-stream' },
+});
+await assert.rejects(async () => {
+  for await (const _ev of parseSSE(badJsonResp)) {}
+}, err => err instanceof SSEParseError && err.raw === '{not-json}');
+
 console.log('TypeScript SDK ecosystem extensions: ok');

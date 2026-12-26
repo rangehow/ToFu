@@ -20,9 +20,12 @@ use super::cadence::{load_frame_sequence, probe_video_dimensions};
 use super::compare::{fit_rgb_into_box, ComparisonFitMode};
 use super::compositor::{probe_av_qa, FrameRate};
 use super::cutlist::ShotTransition;
+use super::finish::{
+    apply_film_finish, apply_living_backdrop, blend_cinema_transition, FilmFinishSpec,
+};
 use super::image_ops::{
-    blend_rgb, blit_rgb, compose_grid, draw_label, draw_line, draw_polyline, load_rgb_f32,
-    resize_rgb, save_rgb_f32, scale_rgb_brightness, zoom_about, RgbF32,
+    blit_rgb, compose_grid, draw_label, draw_line, draw_polyline, load_rgb_f32, resize_rgb,
+    save_rgb_f32, zoom_about, RgbF32,
 };
 use super::typography::{
     rasterize_html_batch_default, HtmlBatchRasterizer, PreparedLayer, RgbaLayer,
@@ -320,6 +323,22 @@ pub struct ShowcaseRightSegment {
     /// Optional `[c, t, s]` parabola drawn in gold over the right-pane viewport.
     #[serde(default)]
     pub overlay_parabola: Option<[f64; 3]>,
+    /// Optional optical blur radius (px) turning live footage into a velvet cinema backdrop.
+    #[serde(default)]
+    pub backdrop_blur_px: f32,
+    /// Optional ink-scrim darkening in `[0.0, 0.95]` blended over the backdrop.
+    #[serde(default)]
+    pub backdrop_dim: f32,
+    /// Optional scrim color RGB (defaults to warm obsidian `[0.043, 0.039, 0.035]`).
+    #[serde(default)]
+    pub backdrop_tint_rgb: Option<[f32; 3]>,
+    /// Optional transparent RGBA Chromium HTML/SVG plate composited over this segment
+    /// (ideal for living-footage cinema openers, title cards, and closing plates).
+    #[serde(default)]
+    pub foreground_html: Option<String>,
+    /// Smooth fade-in/out frame count for `foreground_html` (default `0`).
+    #[serde(default)]
+    pub foreground_fade_frames: usize,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -341,6 +360,9 @@ pub struct ShowcaseSpec {
     pub bg_rgb: [f32; 3],
     #[serde(default = "default_divider_rgb")]
     pub divider_rgb: [f32; 3],
+    /// Optional unified optical cinema finish (vignette, fine 35mm micro-grain, warm print tint).
+    #[serde(default)]
+    pub film_finish: Option<FilmFinishSpec>,
     #[serde(default)]
     pub left_panels: Vec<ShowcasePanelSpec>,
     /// Optional streaming animated left-pane timeline (`video` / `frames` / `still` / `html`),
@@ -652,17 +674,18 @@ pub fn render_showcase_video_with_rasterizer(
         }
     }
     let mut right_html_idx: Vec<Option<usize>> = Vec::with_capacity(spec.right_segments.len());
+    let mut right_fg_html_idx: Vec<Option<usize>> = Vec::with_capacity(spec.right_segments.len());
     for seg in &spec.right_segments {
+        let (rw, rh) = if seg.fullscreen {
+            (w, h)
+        } else {
+            let [top, right, bottom, left] = seg.right_inset_px;
+            (
+                right_w.saturating_sub(left + right).max(32),
+                h.saturating_sub(top + bottom).max(32),
+            )
+        };
         if seg.kind == ShowcaseRightKind::Html {
-            let (rw, rh) = if seg.fullscreen {
-                (w, h)
-            } else {
-                let [top, right, bottom, left] = seg.right_inset_px;
-                (
-                    right_w.saturating_sub(left + right).max(32),
-                    h.saturating_sub(top + bottom).max(32),
-                )
-            };
             let idx = html_batch.len();
             html_batch.push((
                 seg.html.clone().unwrap_or_default(),
@@ -673,6 +696,17 @@ pub fn render_showcase_video_with_rasterizer(
             right_html_idx.push(Some(idx));
         } else {
             right_html_idx.push(None);
+        }
+        if let Some(fg) = seg
+            .foreground_html
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        {
+            let idx = html_batch.len();
+            html_batch.push((fg.to_owned(), rw as u32, rh as u32, true));
+            right_fg_html_idx.push(Some(idx));
+        } else {
+            right_fg_html_idx.push(None);
         }
     }
     let mut overlay_html_idx: Vec<Option<usize>> = Vec::with_capacity(spec.overlay_panels.len());
@@ -760,9 +794,20 @@ pub fn render_showcase_video_with_rasterizer(
         }
     }
 
-    // Decode HTML right segments.
+    // Decode HTML right segments & transparent living-backdrop foreground layers.
     let mut right_html_buffers: Vec<Option<RgbF32>> = Vec::with_capacity(spec.right_segments.len());
+    let mut right_fg_layers: Vec<Option<PreparedLayer>> =
+        Vec::with_capacity(spec.right_segments.len());
     for (i, seg) in spec.right_segments.iter().enumerate() {
+        let (rw, rh) = if seg.fullscreen {
+            (w, h)
+        } else {
+            let [top, right, bottom, left] = seg.right_inset_px;
+            (
+                right_w.saturating_sub(left + right).max(32),
+                h.saturating_sub(top + bottom).max(32),
+            )
+        };
         if let Some(bi) = right_html_idx[i] {
             let bytes = pngs.get(bi).ok_or_else(|| {
                 io::Error::other(format!("missing rasterized right html '{}'", seg.id))
@@ -773,6 +818,14 @@ pub fn render_showcase_video_with_rasterizer(
             right_html_buffers.push(Some(RgbF32::from_rgb_image(&img)));
         } else {
             right_html_buffers.push(None);
+        }
+        if let Some(bi) = right_fg_html_idx[i] {
+            let bytes = pngs.get(bi).ok_or_else(|| {
+                io::Error::other(format!("missing rasterized foreground_html '{}'", seg.id))
+            })?;
+            right_fg_layers.push(Some(RgbaLayer::from_png_bytes(bytes)?.prepare(rw, rh)));
+        } else {
+            right_fg_layers.push(None);
         }
     }
 
@@ -1106,6 +1159,36 @@ pub fn render_showcase_video_with_rasterizer(
                     } else {
                         raw_right
                     };
+                    if seg.backdrop_blur_px > 0.0 || seg.backdrop_dim > 0.0 {
+                        let tint = seg.backdrop_tint_rgb.unwrap_or([0.043, 0.039, 0.035]);
+                        right_img = apply_living_backdrop(
+                            &right_img,
+                            seg.backdrop_blur_px,
+                            seg.backdrop_dim,
+                            tint,
+                        );
+                    }
+                    if let Some(fg_layer) = &right_fg_layers[seg_idx] {
+                        let fade = seg.foreground_fade_frames.min(seg.frames / 2);
+                        let fg_alpha = if fade == 0 {
+                            1.0f32
+                        } else {
+                            let a_in = if local_idx < fade {
+                                (local_idx + 1) as f32 / (fade + 1) as f32
+                            } else {
+                                1.0
+                            };
+                            let a_out = if seg.frames - 1 - local_idx < fade {
+                                (seg.frames - local_idx) as f32 / (fade + 1) as f32
+                            } else {
+                                1.0
+                            };
+                            a_in.min(a_out)
+                        };
+                        if fg_alpha > 1e-4 {
+                            fg_layer.composite_onto(&mut right_img, fg_alpha);
+                        }
+                    }
                     if seg.overlay_arc_y.is_some() || seg.overlay_parabola.is_some() {
                         apply_telemetry_overlays(
                             &mut right_img,
@@ -1167,27 +1250,16 @@ pub fn render_showcase_video_with_rasterizer(
                         c
                     };
 
-                    // Segment transitions (cut / crossfade / fade_black).
+                    // Segment transitions (cut / crossfade / fade_black / zoom_dissolve / soft_wipe).
                     let tf = seg.transition_frames.min(seg.frames / 2);
                     if tf > 0 && local_idx < tf {
                         let alpha = (local_idx + 1) as f32 / (tf + 1) as f32;
-                        canvas = match seg.transition {
-                            ShotTransition::Cut => canvas,
-                            ShotTransition::Crossfade => match prev_tail_frame.as_ref() {
-                                Some(prev) => blend_rgb(prev, &canvas, alpha),
-                                None => scale_rgb_brightness(&canvas, alpha),
-                            },
-                            ShotTransition::FadeBlack => match prev_tail_frame.as_ref() {
-                                Some(prev) => {
-                                    if alpha < 0.5 {
-                                        scale_rgb_brightness(prev, 1.0 - alpha * 2.0)
-                                    } else {
-                                        scale_rgb_brightness(&canvas, (alpha - 0.5) * 2.0)
-                                    }
-                                }
-                                None => scale_rgb_brightness(&canvas, alpha),
-                            },
-                        };
+                        canvas = blend_cinema_transition(
+                            prev_tail_frame.as_ref(),
+                            &canvas,
+                            &seg.transition,
+                            alpha,
+                        );
                     }
                     if local_idx + 1 == seg.frames {
                         prev_tail_frame = Some(canvas.clone());
@@ -1199,6 +1271,11 @@ pub fn render_showcase_video_with_rasterizer(
                         if a > 1e-4 {
                             layer.composite_onto(&mut canvas, a);
                         }
+                    }
+
+                    // Unified optical cinema finishing (vignette, fine 35mm micro-grain, warm print tint).
+                    if let Some(finish) = &spec.film_finish {
+                        apply_film_finish(&mut canvas, finish, global_idx);
                     }
 
                     if sheet_out.is_some() && local_idx == mid_local {

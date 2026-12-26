@@ -210,14 +210,17 @@ a restart if another host or a running worker holds the destination lock.
 The quiescence gate holds a restart while the serving engine reports live
 attempts, bounded by its budget. When the budget expires with a measured count
 still in flight, it releases as outcome `deadline`; a positive last count
-settles as `live_attempts_force_settled` with proceedReason
+retains the legacy gate label `live_attempts_force_settled` with proceedReason
 `deadline-live-attempts-force-settled`, while an engine whose attempt count
 cannot be read holds to the deadline through the blocking door and releases as
 `deadline-unobserved`/`planned_restart_engine_unobserved` (the deferred door
 names an unreadable engine at once as
 `unobserved`/`engine_unobservable_restart_proceeded` when its budget is
 nonzero). There is no separate "cooperative-handoff" outcome: the gate never
-claims a handoff it does not own.
+claims a handoff it does not own. These legacy gate labels and `inFlightAtRelease` describe only the last
+gate snapshot, not a terminal count or proof of cancellation. Attempts may finish
+or reach a resumable boundary before the later drain; the engine drain record,
+not the gate, names the actual cancelled and preserved attempts.
 The engine's stop path owns the drain — for a supervisor's planned restart it
 quiesces new admissions, waits one `HEARTBEAT_INTERVAL_MS` (20 s) cooperative
 window for in-flight attempts to settle or report a resumable boundary, then

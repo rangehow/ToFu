@@ -254,6 +254,14 @@ where
     decision
 }
 
+fn deadline_diagnostic(decision: &RestartTriggerDecision) -> String {
+    format!(
+        "restart trigger released at its deadline with {} live attempt(s) in the last gate snapshot; this is not a settlement count: the subsequent engine drain determines actual outcomes (legacy gate labels follow): {}",
+        decision.in_flight_at_release.unwrap_or(0),
+        decision.log_line()
+    )
+}
+
 /// Write the hold decision where an operator can find it.
 pub(super) fn log_restart_trigger(decision: &RestartTriggerDecision) {
     // A clamped budget is announced before the outcome: an owner who raised the
@@ -280,10 +288,8 @@ pub(super) fn log_restart_trigger(decision: &RestartTriggerDecision) {
         "quiet-now" => slog!(Info, "restart trigger: {}", decision.log_line()),
         "deadline" => slog!(
             Warning,
-            "restart trigger released at its deadline with attempts still in flight; explicitly force-settling {} live attempt(s) under cause {}: {}",
-            decision.in_flight_at_release.unwrap_or(0),
-            decision.proceed_reason(),
-            decision.log_line()
+            "{}",
+            deadline_diagnostic(decision)
         ),
         "deadline-unobserved" => slog!(
             Warning,
@@ -653,6 +659,40 @@ mod tests {
 
     fn measured_registry(count: usize) -> Value {
         json!({"ok": true, "state": "measured", "source": "engine_registry", "in_flight": count})
+    }
+
+    #[test]
+    fn synthetic_gate_snapshot_is_not_a_terminal_settlement() {
+        let busy = RestartTriggerObservation::combine(FrontDoorProof::Unknown, Some(3));
+        let deadline =
+            await_restart_quiescence("test", "manager", 0.01, Duration::from_millis(1), || {
+                RestartProbe::Observed(busy.clone())
+            });
+        assert_eq!(deadline.outcome, "deadline");
+        let message = deadline_diagnostic(&deadline);
+        assert!(
+            message.contains("3 live attempt(s) in the last gate snapshot"),
+            "{message}"
+        );
+        assert!(message.contains("not a settlement count"), "{message}");
+        assert!(!message.contains("explicitly force-settling"), "{message}");
+        assert_eq!(
+            deadline.to_json()["settlement"],
+            "live_attempts_force_settled"
+        );
+
+        let mut observations = [
+            busy,
+            RestartTriggerObservation::combine(FrontDoorProof::Unknown, Some(0)),
+        ]
+        .into_iter();
+        let quiet =
+            await_restart_quiescence("test", "manager", 1.0, Duration::from_millis(1), || {
+                RestartProbe::Observed(observations.next().unwrap())
+            });
+        assert_eq!(quiet.outcome, "quiet");
+        assert_eq!(quiet.in_flight_at_release, Some(0));
+        assert_eq!(quiet.to_json()["settlement"], "planned_restart");
     }
 
     #[test]

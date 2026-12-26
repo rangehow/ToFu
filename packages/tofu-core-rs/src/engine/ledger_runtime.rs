@@ -3491,5 +3491,50 @@ mod tests {
         assert!(plain_body.get("reasoning_effort").is_none());
         assert!(plain_body.get("thinking").is_none());
         assert_eq!(compaction_target_max_tokens(Some(32_768), None), 2048);
+
+        // 7. WireEndpointTarget::from_resolved_for_compaction enforces the
+        //    compaction cap even when the route declares a larger max_output_tokens,
+        //    whereas always-on reasoning targets retain their declared headroom.
+        let make_route = |max_out: Option<u64>, profile: Option<Value>| {
+            let mut route = crate::engine::provider_routing::test_resolved_media_route(
+                "opencode_go",
+                "https://opencode.ai/inference/go/openai/v1",
+                "deepseek",
+                "deepseek-v4.1-flash-1214",
+                "deepseek-v4.1-flash",
+            );
+            route.max_output_tokens = max_out;
+            route.inference_profile = profile;
+            route
+        };
+        let disableable_route = make_route(Some(384_000), Some(ds_native));
+        let disableable_cap = compaction_target_max_tokens(
+            disableable_route.max_output_tokens,
+            disableable_route.inference_profile.as_ref(),
+        );
+        let disableable_target =
+            crate::engine::provider_wire::WireEndpointTarget::from_resolved_for_compaction(
+                disableable_route,
+                disableable_cap,
+            );
+        assert_eq!(
+            disableable_target.max_tokens, 2048,
+            "from_resolved_for_compaction must enforce 2048 cap even when route.max_output_tokens is 384_000"
+        );
+
+        let always_on_route = make_route(Some(384_000), Some(ds_oc));
+        let always_on_cap = compaction_target_max_tokens(
+            always_on_route.max_output_tokens,
+            always_on_route.inference_profile.as_ref(),
+        );
+        let always_on_target =
+            crate::engine::provider_wire::WireEndpointTarget::from_resolved_for_compaction(
+                always_on_route,
+                always_on_cap,
+            );
+        assert_eq!(
+            always_on_target.max_tokens, 384_000,
+            "always-on reasoning route must keep declared headroom so thinking+JSON never truncates"
+        );
     }
 }

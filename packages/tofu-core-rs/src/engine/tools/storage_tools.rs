@@ -4025,11 +4025,17 @@ pub fn tool_rule_board_with_workspace(
                 is_error: true,
             };
         };
-        let mut end = value.len().min(256);
-        while end > 0 && !value.is_char_boundary(end) {
-            end -= 1;
+        if tofu_compaction::context_ledger::l1_skeleton::contains_ledger_stub_artifact(value) {
+            return ToolRun::Finished {
+                output: "Refused: rule_board value contains compacted ledger stub markers; recall verbatim evidence before pinning a rule.".to_owned(),
+                is_error: true,
+            };
         }
-        Some(value[..end].to_owned())
+        let clipped = tofu_compaction::context_ledger::l1_skeleton::utf8_prefix_by_chars(
+            value,
+            tofu_compaction::context_ledger::l1_skeleton::RULE_BOARD_MAX_VALUE_CHARS,
+        );
+        Some(clipped.to_owned())
     } else {
         None
     };
@@ -5066,6 +5072,54 @@ mod tests {
             ok_rb.contains("rule_board updated (set build_flag)"),
             "{ok_rb}"
         );
+
+        let ToolRun::Finished {
+            output: stub_err,
+            is_error: true,
+        } = tool_rule_board_with_workspace(
+            &ctx_rb,
+            Some(&db.workspace),
+            true,
+            &json!({
+                "op": "set",
+                "key": "poisoned_rule",
+                "value": "Remember ...[omitted 1200 bytes; recall_span(seq_start=9, seq_end=9)]"
+            }),
+            &cancel,
+        )
+        else {
+            panic!("ledger stub marker in rule_board value must be refused");
+        };
+        assert!(
+            stub_err.contains("compacted ledger stub markers"),
+            "{stub_err}"
+        );
+
+        let ctx_rb_cjk = make_ctx(&client, 7, conv_id, "c-rb-2");
+        let cjk_rule = "不要截断中文规则内容".repeat(30); // 300 chars / 900 bytes (> old 256-byte limit)
+        let ToolRun::Finished {
+            output: cjk_ok,
+            is_error: false,
+        } = tool_rule_board_with_workspace(
+            &ctx_rb_cjk,
+            Some(&db.workspace),
+            true,
+            &json!({"op": "set", "key": "cjk_standing_rule", "value": cjk_rule}),
+            &cancel,
+        )
+        else {
+            panic!("300-char CJK rule must succeed");
+        };
+        assert!(
+            cjk_ok.contains("rule_board updated (set cjk_standing_rule)"),
+            "{cjk_ok}"
+        );
+        let mirrored_rules = pm_store.read_rules().unwrap();
+        let mirrored_cjk = mirrored_rules
+            .iter()
+            .find(|r| r.key == "cjk_standing_rule")
+            .expect("mirrored CJK rule in RULES.md");
+        assert_eq!(mirrored_cjk.value, cjk_rule);
 
         // 4. `recall_span_request` scopes to caller's exact `frame_id`!
         let mut sub_ctx = make_ctx(&client, 7, conv_id, "c-recall");

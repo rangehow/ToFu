@@ -1387,7 +1387,7 @@ impl ProviderPort for LazyScheduledCompactionProvider {
                             route.max_output_tokens,
                             route.inference_profile.as_ref(),
                         );
-                        WireEndpointTarget::from_resolved(route, cap)
+                        WireEndpointTarget::from_resolved_for_compaction(route, cap)
                     })
                     .collect();
                 if !targets.is_empty() && !routes_map.contains_key(&cheap_model) {

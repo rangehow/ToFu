@@ -2214,18 +2214,19 @@ async fn desktop_status_offers_only_attested_rust_native_windows_zip_and_quarant
     let dir = unique_scratch_dir("desktop_download");
     let dist = dir.join("desktop_dist");
     std::fs::create_dir(&dist).unwrap();
-    let server_ver = include_str!("../../../../VERSION").trim();
-    let built_zip = format!("Tofu-{server_ver}-windows-x86_64.zip");
+    let server_version = include_str!("../../../../VERSION").trim();
+    let built_zip_owned = format!("Tofu-{server_version}-windows-x86_64.zip");
+    let built_zip = built_zip_owned.as_str();
     let mirrored_zip = "Tofu-0.19.9-windows-x86_64.zip";
-    let missing_zip = "Tofu-9.99.9-windows-x86_64.zip";
+    let missing_zip = "Tofu-0.19.11-windows-x86_64.zip";
     let legacy_exe = "Tofu-Setup-0.19.4-win64.exe";
     let node_exe = "tofu-node-0.19.12.exe";
 
-    let built_bytes_vec = format!("PK\x03\x04rust-native-zip-{server_ver}").into_bytes();
-    let built_bytes: &[u8] = &built_bytes_vec;
+    let built_bytes_owned = format!("PK\x03\x04rust-native-zip-{server_version}").into_bytes();
+    let built_bytes = built_bytes_owned.as_slice();
     let mirrored_bytes = b"PK\x03\x04rust-native-zip-0.19.9";
     let legacy_bytes = b"MZ\x90\x00NullsoftInst-legacy-0.19.4";
-    std::fs::write(dist.join(&built_zip), built_bytes).unwrap();
+    std::fs::write(dist.join(built_zip), built_bytes).unwrap();
     std::fs::write(dist.join(mirrored_zip), mirrored_bytes).unwrap();
     std::fs::write(dist.join(legacy_exe), legacy_bytes).unwrap();
     std::fs::write(dist.join(node_exe), b"node-bin").unwrap();
@@ -2268,6 +2269,7 @@ async fn desktop_status_offers_only_attested_rust_native_windows_zip_and_quarant
     let qbody = quarantined.json();
     assert_eq!(qbody["data"]["downloads"], json!([]), "{qbody}");
     assert_eq!(qbody["data"]["distribution_status"], "legacy_quarantined");
+    assert_eq!(qbody["data"]["server_version"], server_version);
     let rejected = qbody["data"]["rejected_downloads"].as_array().unwrap();
     assert_eq!(rejected.len(), 1);
     assert_eq!(rejected[0]["filename"], legacy_exe);
@@ -2286,23 +2288,24 @@ async fn desktop_status_offers_only_attested_rust_native_windows_zip_and_quarant
     assert_eq!(blocked_dl.json()["code"], "legacy_artifact_quarantined");
 
     // Phase 2: Attested rust-native ZIPs added alongside legacy .exe -> ONLY attested ZIP served.
+    let built_fingerprint = format!("rust-native:{server_version}:deadbeef1234");
     std::fs::write(
         &manifest,
         json!({"artifacts": {
-            &built_zip: {
-                "filename": &built_zip,
+            built_zip: {
+                "filename": built_zip,
                 "os": "windows",
                 "arch": "x86_64",
                 "label": "Windows (x64) portable ZIP",
                 "size": built_bytes.len(),
                 "sha256": sha256_hex(built_bytes),
-                "version": server_ver,
+                "version": server_version,
                 "source": "built",
                 "kind": "full",
                 "runtime_kind": "rust-native",
                 "format": "zip",
                 "server_commit": "deadbeef1234",
-                "build_fingerprint": format!("rust-native:{server_ver}:deadbeef1234")
+                "build_fingerprint": built_fingerprint
             },
             mirrored_zip: {
                 "filename": mirrored_zip,

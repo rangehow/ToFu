@@ -14,6 +14,8 @@ members = [
     "packages/tofu-core-rs",
     "packages/tofu-core-utils",
     "packages/tofu-db",
+    "packages/tofu-desktop",
+    "packages/tofu-desktop-shell",
     "packages/tofu-engine-e2e",
     "packages/tofu-front-rs/host",
     "packages/tofu-harness-index",

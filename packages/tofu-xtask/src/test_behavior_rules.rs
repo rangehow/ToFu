@@ -625,7 +625,7 @@ pub(crate) fn plan_script_path(
     }
     if path.contains("linux_desktop_arch") {
         plan.node_tests
-            .insert("tests/windows_desktop_packaging.test.cjs".to_owned());
+            .insert("tests/unix_desktop_packaging.test.cjs".to_owned());
         covered = true;
     }
     if path.contains("vite_asset")
@@ -701,6 +701,7 @@ pub(crate) fn plan_repo_config_and_workflow(
         if path.contains("desktop") || path.contains("release") {
             for test_path in [
                 "tests/windows_desktop_packaging.test.cjs",
+                "tests/unix_desktop_packaging.test.cjs",
                 "tests/android_apk_verification.test.cjs",
             ] {
                 if present(test_path) {

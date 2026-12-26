@@ -216,3 +216,27 @@ fn commit_staged_rejects_racing_duplicate_stage_from_same_generation() {
     );
     assert_eq!(projection.current_sequence_and_revision(), (2, 1));
 }
+
+#[test]
+fn failed_budget_exceeded_settlement_emits_empty_resume_options() {
+    let completed_tool = json!({
+        "toolCallId": "tc-1",
+        "toolName": "read_file",
+        "status": "completed",
+        "result": "ok",
+    });
+    let proj = LiveProjection::new(0, 0, String::new(), String::new(), vec![completed_tool]);
+    proj.mark_checkpoint_committed();
+    let settled = proj
+        .prepare(
+            &test_identity(),
+            &json!({
+                "type": "done",
+                "finishReason": "error",
+                "error": {"kind": "budget_exceeded", "detail": "execution_deadline_exceeded"}
+            }),
+            Some(&json!({"status": "error", "checkpointCommitted": true})),
+        )
+        .unwrap();
+    assert_eq!(settled.settlement["resumeOptions"], json!([]));
+}

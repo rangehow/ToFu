@@ -502,8 +502,10 @@ Decision:
    plus `StorageProjection::record_checkpoint_committed` from `StorageV2DurableStore`)
    so failed Turns with committed checkpoints, replayable tool rounds, and confirmed
    usage advertise `continue` / `checkpoint_resume` ahead of `regenerate`, while
-   unproduced, uncheckpointed, `usageComplete: false`, or `budget_exceeded` failures
-   stand down to `regenerate` alone.
+   unproduced, uncheckpointed, or `usageComplete: false` failures stand down to
+   `regenerate` alone, and `budget_exceeded` failures emit `[]` (matching
+   pre-transport `refusal_resume_options` because exhausted attended execution
+   limits cannot resume or regenerate under the same cap).
 3. Admit `failed` sources and multi-hop resumed sources identically in both `tofu-db`
    and `tofu-sql-authority` `attended_recovery_checkpoint`; accept cleanly settled
    unbilled pre-response trailing error rounds in `attended_checkpoint_usage_checked`

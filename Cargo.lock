@@ -3164,6 +3164,8 @@ dependencies = [
  "tofu-contracts",
  "tofu-core-rs",
  "tofu-core-utils",
+ "tofu-desktop",
+ "tofu-desktop-shell",
  "tofu-manager",
  "tofu-memory",
  "tofu-model-routing",
@@ -3337,6 +3339,29 @@ dependencies = [
  "uuid",
  "zeroize",
  "zstd",
+]
+
+[[package]]
+name = "tofu-desktop"
+version = "0.1.0"
+dependencies = [
+ "getrandom 0.2.17",
+ "hex",
+ "libc",
+ "serde_json",
+ "tempfile",
+ "tofu-bytes-util",
+ "tofu-desktop-shell",
+ "tofu-manager",
+]
+
+[[package]]
+name = "tofu-desktop-shell"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "tempfile",
+ "tofu-bytes-util",
 ]
 
 [[package]]
@@ -3607,6 +3632,7 @@ dependencies = [
  "tofu-browser",
  "tofu-bytes-util",
  "tofu-contracts",
+ "tofu-desktop-shell",
  "tofu-paper",
  "tofu-resource-fabric",
  "tofu-runtime-ops",

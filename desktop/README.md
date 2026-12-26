@@ -48,7 +48,7 @@ launcher. Cross builds can pass an ARM64 or x86-64 output directory via
 ## What is included
 
 - `Tofu` — the `tofu` binary copied under its desktop name; argv[0] starts the
-  desktop launcher (`packages/tofu-cli/src/desktop_launcher.rs`). Native Windows
+  desktop launcher (`packages/tofu-desktop/src/launcher/`). Native Windows
   builds use `Tofu.exe` and the `.exe` payload names.
 - `bin/` (with `target/release/` compatibility links on Unix) contains `tofu`, `tofu-manager`,
   `tofu-server`, `tofu-db`, `tofu-sql-authority`, `tofu-overleaf-mcp`,
@@ -214,10 +214,12 @@ Runtime behavior on Windows:
   (`HKCU\...\Run`, avoiding any console window at login).
 
 The [installer definition](windows/Tofu.iss) consumes the checked native
-tree from `scripts/stage_native_bundle.sh`. The Windows job in
-`.github/workflows/desktop.yml` installs the compiled artifact, repeats
-installation in place, checks the frontend digest and binary inventory,
-exercises Resource Fabric, **launches `Tofu.exe --no-browser --no-tray`
-end-to-end and asserts `/api/ready` (`ready: true`), `/` Vite assets, and
-`data/tofudb-authority/CONTROL`**, then stops cleanly and uninstalls. A data
-file must survive both installation and removal before upload.
+tree from `scripts/stage_native_bundle.sh` via `desktop/windows/package.sh`.
+For fast native Windows iteration without rebuilding `tofu-server`/`tofu-db`/Vite,
+run `.\desktop\windows\dev_build.ps1 -Fast -Run` (or `-Test`, `-Full -Smoke`).
+The Windows job in `.github/workflows/desktop.yml` and local Windows dev share
+`desktop/windows/smoke_test.mjs` to check installation, reinstallation, runtime
+inventory, the frontend digest, **a live headless launch of
+`Tofu.exe --no-browser --no-tray` reaching `/api/ready` (`ready: true`), `/`
+Vite assets, and `data/tofudb-authority/CONTROL`**, live in-place upgrade, and
+removal while retaining user data.

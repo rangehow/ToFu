@@ -1,0 +1,25 @@
+[package]
+name = "tofu-desktop-shell"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Cross-platform native desktop window shell: DPI-aware geometry, isolated Chromium app-window launching, Win32 DWM framing/icons/AppUserModelID/URL protocol, native dialogs, and OS locale detection."
+
+[lib]
+name = "tofu_desktop_shell"
+path = "src/lib.rs"
+
+[dependencies]
+serde_json.workspace = true
+tofu-bytes-util = { path = "../tofu-bytes-util" }
+
+[dev-dependencies]
+tempfile.workspace = true
+
+# Uses unsafe code strictly inside `src/windows.rs` for Win32 desktop UI FFI;
+# intentionally does not inherit the workspace `unsafe_code = "forbid"` lint.
+[lints.clippy]
+too_many_arguments = "allow"
+type_complexity = "allow"
+result_large_err = "allow"

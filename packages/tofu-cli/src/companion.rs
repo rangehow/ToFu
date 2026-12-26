@@ -953,7 +953,7 @@ pub fn open_path_in_os(path: &Path) -> Result<String, String> {
     }
     #[cfg(windows)]
     {
-        tofu_manager::win32::open_path_native(path).map_err(|e| e.to_string())?;
+        tofu_desktop_shell::open_path_native(path).map_err(|e| e.to_string())?;
         return Ok("ShellExecuteW".to_owned());
     }
     #[cfg(not(windows))]

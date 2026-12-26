@@ -1,4 +1,8 @@
 use super::*;
+use serde_json::json;
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::sync::atomic::AtomicBool;
 
 #[test]
 fn bilingual_splash_html_embeds_brand_icon_and_escapes_version() {
@@ -22,24 +26,9 @@ fn bilingual_splash_html_embeds_brand_icon_and_escapes_version() {
     assert!(en.contains("Preparing local workspace"));
     assert!(en.contains("Auto-Switch Free Port & Start"));
 
-    assert_eq!(
-        decorate_desktop_app_url("http://127.0.0.1:15001"),
-        "http://127.0.0.1:15001?desktop=1"
-    );
-    assert_eq!(
-        decorate_desktop_app_url("http://127.0.0.1:15001/#/world"),
-        "http://127.0.0.1:15001/?desktop=1#/world"
-    );
-    assert_eq!(
-        decorate_desktop_app_url("http://127.0.0.1:15001/?desktop=1#/world"),
-        "http://127.0.0.1:15001/?desktop=1#/world"
-    );
-
-    // A single persistent app window may start on the splash page at the
-    // workspace geometry; the explicit geometry override must win.
     let workspace_geometry = compute_surface_geometry(
         SurfaceKind::Workspace,
-        Some(tofu_manager::win32::WorkArea {
+        Some(WorkArea {
             x: 0,
             y: 0,
             width: 1280,
@@ -80,7 +69,7 @@ fn splash_server_serves_status_enforces_csrf_and_delivers_recovery_action() {
     server.set_step(SplashStep::Server);
     server.set_port_switched(15000, 15001);
 
-    let status = crate::http_client::get_json("127.0.0.1", server.port(), "/status.json", 2.0)
+    let status = crate::loopback_http::get_json("127.0.0.1", server.port(), "/status.json", 2.0)
         .expect("GET /status.json");
     assert_eq!(status.status, 200);
     assert_eq!(status.json["phase"], "starting");
@@ -91,15 +80,13 @@ fn splash_server_serves_status_enforces_csrf_and_delivers_recovery_action() {
         .unwrap_or("")
         .contains("15001"));
 
-    // Ready handoff targets the same window in place (ready -> navigate).
     server.mark_ready("http://127.0.0.1:15000/?desktop=1");
-    let ready = crate::http_client::get_json("127.0.0.1", server.port(), "/status.json", 2.0)
+    let ready = crate::loopback_http::get_json("127.0.0.1", server.port(), "/status.json", 2.0)
         .expect("GET /status.json ready");
     assert_eq!(ready.json["phase"], "ready");
     assert_eq!(ready.json["targetUrl"], "http://127.0.0.1:15000/?desktop=1");
 
-    // POST without CSRF token must be rejected with 403.
-    let unauth = crate::http_client::post_json(
+    let unauth = crate::loopback_http::post_json(
         "127.0.0.1",
         server.port(),
         "/api/action",
@@ -109,7 +96,6 @@ fn splash_server_serves_status_enforces_csrf_and_delivers_recovery_action() {
     .expect("POST unauth");
     assert_eq!(unauth.status, 403);
 
-    // Authorized POST wakes recovery waiter with the exact action.
     let token = server.csrf_token().to_owned();
     let port = server.port();
     let sender = std::thread::spawn(move || {
@@ -129,60 +115,4 @@ fn splash_server_serves_status_enforces_csrf_and_delivers_recovery_action() {
     assert_eq!(action, SplashAction::RetryAutoPort);
     sender.join().expect("sender joined");
     server.shutdown_now();
-}
-
-#[test]
-fn surface_geometry_fits_common_windows_dpi_monitors_and_centers_cleanly() {
-    // 1920x1080 @ 150% DPI excluding taskbar = 1280x672 DIP.
-    let laptop_150 = tofu_manager::win32::WorkArea {
-        x: 0,
-        y: 0,
-        width: 1280,
-        height: 672,
-    };
-    let ws = compute_surface_geometry(SurfaceKind::Workspace, Some(laptop_150));
-    assert!(ws.width <= laptop_150.width - 32, "width overflow: {ws:?}");
-    assert!(
-        ws.height <= laptop_150.height - 28,
-        "height overflow: {ws:?}"
-    );
-    assert!(ws.x > 0 && ws.y > 0, "must center inside monitor: {ws:?}");
-
-    // 1920x1080 @ 125% DPI excluding taskbar = 1536x816 DIP.
-    let laptop_125 = tofu_manager::win32::WorkArea {
-        x: 0,
-        y: 0,
-        width: 1536,
-        height: 816,
-    };
-    let ws125 = compute_surface_geometry(SurfaceKind::Workspace, Some(laptop_125));
-    assert!(ws125.width <= laptop_125.width - 32);
-    assert!(ws125.height <= laptop_125.height - 28);
-    assert!(ws125.width >= 1040 && ws125.height >= 660);
-
-    let splash = compute_surface_geometry(SurfaceKind::Splash, Some(laptop_150));
-    assert_eq!((splash.width, splash.height), (440, 380));
-    assert_eq!(splash.x, (1280 - 440) / 2);
-
-    let dialog = compute_surface_geometry(SurfaceKind::Dialog, Some(laptop_150));
-    assert_eq!(dialog.width, 480);
-    assert!(dialog.height <= laptop_150.height - 40);
-
-    // Isolated profile prep writes First Run + Preferences once without clobbering existing prefs.
-    let dir = tempfile::tempdir().expect("tempdir");
-    prepare_isolated_shell_profile(dir.path()).expect("seed profile");
-    assert!(dir.path().join("First Run").is_file());
-    let prefs_path = dir.path().join("Default/Preferences");
-    assert!(prefs_path.is_file());
-    std::fs::write(&prefs_path, r#"{"custom":true}"#).expect("customize prefs");
-    prepare_isolated_shell_profile(dir.path()).expect("idempotent re-seed");
-    assert_eq!(
-        std::fs::read_to_string(&prefs_path).unwrap(),
-        r#"{"custom":true}"#
-    );
-
-    let args = build_chromium_app_args("http://127.0.0.1:15000?desktop=1", ws125, Some(dir.path()));
-    assert!(args.iter().any(|a| a == "--disable-extensions"));
-    assert!(args.iter().any(|a| a.starts_with("--window-position=")));
-    assert!(args.iter().any(|a| a.starts_with("--user-data-dir=")));
 }

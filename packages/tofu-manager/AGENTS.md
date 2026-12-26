@@ -87,6 +87,10 @@ process boundaries are in `docs/ARCHITECTURE.md`.
 - Threads: never size anything from the host; requests get a thread each.
   `resource_policy.rs` never reads CPU count; only evict-only `retention`
   defaults in `personal` mode consult memory and disk observations.
+- Win32 kernel/process/fs/net/console/time primitives live in decomposed
+  submodules under `src/win32/` (`mod`, `process`, `fs`, `net`, `console`,
+  `time`); desktop windowing/DWM/dialog/URL-protocol chrome lives separately
+  in `packages/tofu-desktop-shell/`.
 - Worker leases (`src/manager/readiness_and_leases.rs`) and checkout ownership
   (`src/ownership.rs`, watching the native manager manifest) follow the exact
   lease and ownership contracts; kernel faults (`EDQUOT`, `TCP_NODELAY`) are

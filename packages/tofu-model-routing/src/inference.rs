@@ -613,6 +613,15 @@ pub fn resolve_inference_profile(
                             previous.insert("can_disable".into(), Value::Bool(false));
                         }
                     }
+                    // When an offering or deployment overrides a disableable
+                    // creator model to always-on reasoning (`can_disable: false`),
+                    // drop any inherited `disabled_effort` so merged profiles
+                    // always pass schema validation cleanly.
+                    if val_map.get("can_disable").and_then(Value::as_bool) == Some(false)
+                        && !val_map.contains_key("disabled_effort")
+                    {
+                        previous.shift_remove("disabled_effort");
+                    }
                 }
                 for (k, v) in val_map {
                     previous.insert(k.clone(), v.clone());

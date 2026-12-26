@@ -252,6 +252,15 @@ fn freeze_tombstones_before(
     active_groups: &[TurnGroupSummary],
     upper_exclusive_group: TurnGroupId,
 ) {
+    freeze_tombstones_in_range(meta, active_groups, TurnGroupId(0), upper_exclusive_group);
+}
+
+fn freeze_tombstones_in_range(
+    meta: &mut FrameMeta,
+    active_groups: &[TurnGroupSummary],
+    lower_inclusive_group: TurnGroupId,
+    upper_exclusive_group: TurnGroupId,
+) {
     let mut newest_seen: BTreeMap<&LineageKey, SeqNo> = BTreeMap::new();
     for group in active_groups.iter().rev() {
         for span in group.spans.iter().rev() {
@@ -263,7 +272,8 @@ fn freeze_tombstones_before(
                 // (cheaper) bytes instead of a 24-token tombstone. `or_insert`
                 // freezes the target once; a later re-read never rewrites it.
                 if span.lineage_key == LineageKey::TurnContext
-                    || (group.group_id < upper_exclusive_group
+                    || (group.group_id >= lower_inclusive_group
+                        && group.group_id < upper_exclusive_group
                         && span.l1_token_cost > TOMBSTONE_TOKEN_COST)
                 {
                     meta.pinned_tombstones
@@ -502,16 +512,42 @@ pub fn reconcile_watermarks_on_commit(
         }
     }
 
-    // 2. High-water sweep: advance the L0 anchor, adopt staged archive
-    //    output, anchor the rules snapshot, evict excess eras and freeze the
-    //    tombstones in one batch.
-    let initial_l0 = sum_zone_tokens(meta, all_unprojected_groups, true);
-    let initial_l1 = sum_zone_tokens(meta, all_unprojected_groups, false);
+    // 2. Decouple L0 cooling from Layer-2/3 archive adoption to preserve
+    //    provider KV-cache prefix stability:
+    //    - 2a. L0 cooling (`initial_l0 > b_l0_high`): shrink the verbatim L0
+    //      tail down to `b_l0_low` and freeze tombstones ONLY inside the
+    //      newly-cooled band `[old_l0_start, saved_l0_start_group)`. Layer 1
+    //      (System), Layer 2 (Archive), Layer 3 (Rules), and all already-cooled
+    //      L1 spans (`< old_l0_start`) stay byte-immutable and KV-cache hot.
+    //    - 2b. Archive adoption (`post_cool_l1 > b_l1_cap && has_staged`): once
+    //      accumulated L1 exceeds its budget and background seals are ready,
+    //      adopt staged episodes/eras, anchor the live rule board, evict excess
+    //      eras, and run full-L1 tombstoning together in one batched prefix
+    //      rebuild.
+    let mut active_groups = groups_after(all_unprojected_groups, meta.projected_sealed_seq);
+    let initial_l0 = sum_zone_tokens(meta, active_groups, true);
+    let old_l0_start = meta.saved_l0_start_group;
+    if initial_l0 > b_l0_high {
+        sweep_l0_down(meta, active_groups, b_l0_low);
+        if policy.aggressive_file_tombstone && meta.saved_l0_start_group > old_l0_start {
+            freeze_tombstones_in_range(
+                meta,
+                active_groups,
+                old_l0_start,
+                meta.saved_l0_start_group,
+            );
+        }
+    }
+
+    let post_cool_l1 = sum_zone_tokens(meta, active_groups, false);
     let has_staged = meta.latest_sealed_seq > meta.projected_sealed_seq
         || meta.latest_era_covered_ep > meta.projected_era_covered_ep;
-
-    let sweep = initial_l0 > b_l0_high || (initial_l1 > b_l1_cap && has_staged);
-    if sweep {
+    let active_eras = meta
+        .projected_era_id_upto
+        .saturating_sub(meta.evicted_era_upto);
+    let archive_over_cap = active_eras > MAX_ACTIVE_ERAS
+        || (active_eras > MIN_ACTIVE_ERAS && archive_tokens_fn(meta).era_tokens > b_archive_cap);
+    if (post_cool_l1 > b_l1_cap && has_staged) || archive_over_cap {
         meta.projected_sealed_seq = meta.latest_sealed_seq;
         meta.projected_era_id_upto = meta.latest_era_id;
         meta.projected_era_covered_ep = meta.latest_era_covered_ep;
@@ -524,13 +560,7 @@ pub fn reconcile_watermarks_on_commit(
             &mut era_end_seq_lookup,
         );
         gc_sealed_sets(meta);
-    }
-
-    let mut active_groups = groups_after(all_unprojected_groups, meta.projected_sealed_seq);
-    if sweep {
-        if initial_l0 > b_l0_high {
-            sweep_l0_down(meta, active_groups, b_l0_low);
-        }
+        active_groups = groups_after(active_groups, meta.projected_sealed_seq);
         if policy.aggressive_file_tombstone {
             freeze_tombstones_before(meta, active_groups, meta.saved_l0_start_group);
         }

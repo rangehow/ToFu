@@ -1,4 +1,5 @@
 import { createButton, createField } from '../ui';
+import { createDisclosureSummary } from '../ui/disclosure';
 import type { AdminOverview } from './studio-console';
 
 export interface IssuerPreflight {
@@ -61,8 +62,8 @@ export function addPreflight(
   bar.className = hasBlocker ? 'sc-health-bar sc-health-bar--alert' : 'sc-health-bar';
   if (hasBlocker || deploy) bar.open = true;
 
-  const summary = doc.createElement('summary');
-  summary.className = 'sc-health-summary';
+  const summary = createDisclosureSummary(doc);
+  summary.classList.add('sc-health-summary');
 
   const chips = doc.createElement('div');
   chips.className = 'sc-health-chips';
@@ -76,7 +77,7 @@ export function addPreflight(
 
   const titleLabel = doc.createElement('strong');
   titleLabel.style.fontSize = '12.5px';
-  titleLabel.style.color = '#f6f0e4';
+  titleLabel.style.color = 'var(--sc-heading)';
   titleLabel.textContent = hasBlocker ? '开售检查 · 待处理' : '系统健康 · 签发就绪';
 
   chips.append(
@@ -98,7 +99,7 @@ export function addPreflight(
   const expandHint = doc.createElement('span');
   expandHint.className = 'sc-card-desc';
   expandHint.style.margin = '0';
-  expandHint.textContent = hasBlocker || deploy ? '查看核验项' : '展开详情 ▾';
+  expandHint.textContent = hasBlocker || deploy ? '查看核验项' : '展开详情';
   const reload = createButton({ label: '重新检查', size: 'sm', disabled: busy, onClick: refresh }, doc);
   reload.classList.add('btn', 'btn-secondary', 'btn-sm');
   reload.dataset.recheckIssuer = 'true';

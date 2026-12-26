@@ -605,7 +605,11 @@ export function openGdrive(
                 accessScope,
                 status?.colab_connected ? false : includeColab,
               );
-              window.location.assign(authorization_url);
+              const parsed = new URL(authorization_url);
+              if (parsed.origin !== 'https://accounts.google.com' || !parsed.pathname.startsWith('/o/oauth2/')) {
+                throw new Error('Invalid Google OAuth authorization URL');
+              }
+              window.location.assign(parsed.href);
             } catch (err) {
               error = err instanceof Error ? err.message : String(err);
               busy = false;

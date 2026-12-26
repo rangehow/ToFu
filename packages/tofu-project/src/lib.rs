@@ -3,6 +3,7 @@
 //! network/download intent analysis, and CLI daemon engine for Tofu.
 
 pub mod ansi_normalize;
+pub(crate) mod candidate_worktree;
 pub mod command_heredoc;
 pub mod command_setup;
 pub mod command_structure;
@@ -39,6 +40,7 @@ pub mod git_scope;
 pub mod gitignore_suggest;
 pub mod glob_match;
 pub mod green_spine;
+pub mod green_spine_config;
 pub mod grep_circuit;
 pub mod grep_engine_plan;
 pub mod grep_redirect;

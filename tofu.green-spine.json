@@ -1,0 +1,5 @@
+{
+  "checkCommand": "set -eu; root=\"$(dirname \"$(git rev-parse --path-format=absolute --git-common-dir)\")\"; t=\"${CARGO_TARGET_DIR:-$root/target}\"; export CARGO_TARGET_DIR=\"$t\"; bin=\"$t/debug/tofu-xtask\"; if [ ! -x \"$bin\" ] || [ -n \"$(find Cargo.toml Cargo.lock packages/tofu-xtask packages/tofu-api-contracts packages/tofu-bytes-util -newer \"$bin\" -print -quit)\" ]; then cargo build --quiet --locked --offline -p tofu-xtask; fi; cargo fmt --all -- --check & p1=$!; node scripts/check_chassis_guardrails.mjs & p2=$!; \"$bin\" architecture & p3=$!; \"$bin\" contracts --check & p4=$!; \"$bin\" package-map --check & p5=$!; \"$bin\" docs-paths --check & p6=$!; cargo check --workspace --tests --locked --offline & p7=$!; rc=0; for p in $p1 $p2 $p3 $p4 $p5 $p6 $p7; do wait \"$p\" || rc=1; done; exit \"$rc\"",
+  "autoRevert": false,
+  "maxBisectWindow": 16
+}

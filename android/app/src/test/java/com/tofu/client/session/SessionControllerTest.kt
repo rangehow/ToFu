@@ -647,6 +647,28 @@ class SessionControllerTest {
 
 
 
+    @Test fun unsanitizable_legacy_url_can_be_edited_and_saved_from_empty_sanitized_snapshot() = runTest {
+        // A legacy row whose URL cannot be auto-sanitized (e.g. credential keyword in path):
+        // ProfilesViewModel.startEdit creates editing = profile.copy(baseUrl = sanitizeForStorage(url).orEmpty()),
+        // yielding baseUrl = "". editProfile must accept that editing snapshot rather than rejecting forever.
+        val legacy = profile("legacy-path", oldHost).copy(
+            baseUrl = "https://$oldHost/token=secret-in-path/proxy/15000/",
+        )
+        assertNull("fixture must be unsanitizable", ServerUrl.sanitizeForStorage(legacy.baseUrl))
+        val dao = FakeDao(legacy); val vault = FakeVault(); val sink = FakeCookieSink()
+        val controller = SessionController(dao, vault, mgr(dao, vault, sink), urlOnly, report = {})
+        val editingSnapshot = legacy.copy(baseUrl = ServerUrl.sanitizeForStorage(legacy.baseUrl).orEmpty())
+        val result = controller.editProfile(
+            editingSnapshot,
+            "legacy-path",
+            "https://$newHost/proxy/15000/",
+            AuthType.NONE,
+            "",
+        )
+        assertTrue(result.login is LoginResult.Success)
+        assertEquals("https://$newHost/proxy/15000/", dao.rows[legacy.id]!!.baseUrl)
+    }
+
     @Test fun explicit_none_on_a_proxy_url_survives_activation_and_editing() = runTest {
         val original = profile("test", oldHost).copy(authType = AuthType.NONE)
         val dao = FakeDao(original); val vault = FakeVault(); val sink = FakeCookieSink()

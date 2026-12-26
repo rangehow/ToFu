@@ -1332,17 +1332,24 @@ pub(super) async fn handle_build_layout(
     };
 
     // Resolve live local source root if local document.
-    let source_root: Option<PathBuf> = doc
+    let local_source_spec: Option<(String, String)> = doc
         .get("source")
         .and_then(Value::as_object)
         .filter(|s| s.get("source").and_then(Value::as_str) == Some("local"))
         .and_then(|s| {
-            let proj = s.get("project_root").and_then(Value::as_str)?;
+            let proj = s.get("project_root").and_then(Value::as_str)?.to_owned();
             let main_rel = s
                 .get("main_file")
                 .and_then(Value::as_str)
                 .filter(|x| !x.is_empty())
-                .or_else(|| s.get("path").and_then(Value::as_str))?;
+                .or_else(|| s.get("path").and_then(Value::as_str))?
+                .to_owned();
+            Some((proj, main_rel))
+        });
+
+    let build_id_owned = build_id.to_owned();
+    let result = crate::spawn_blocking(move || {
+        let source_root: Option<PathBuf> = local_source_spec.and_then(|(proj, main_rel)| {
             let root = std::fs::canonicalize(proj).ok()?;
             let joined = std::fs::canonicalize(root.join(main_rel)).ok()?;
             if !joined.starts_with(&root) {
@@ -1350,9 +1357,6 @@ pub(super) async fn handle_build_layout(
             }
             joined.parent().map(Path::to_path_buf)
         });
-
-    let build_id_owned = build_id.to_owned();
-    let result = crate::spawn_blocking(move || {
         let raw_bytes =
             crate::routes::deflate::gunzip_bytes(&gz_bytes, MAX_SYNCTEX_DECOMPRESSED_BYTES)
                 .unwrap_or(gz_bytes);

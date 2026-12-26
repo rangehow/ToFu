@@ -817,7 +817,7 @@ function renderLeadsTab(props: AttentionCenterViewProps): TemplateResult {
         const tone = leadPhaseTone(lead.phase);
         const clearKey = `op:clear_queue:${lead.conversationId}`;
         const reviveKey = `op:lead:${lead.conversationId}`;
-        const syncKey = `op:sync:${lead.projectPath.replace(/[/\\]+$/, '')}`;
+        const syncKey = `op:sync:${(lead.projectPath || '').replace(/[/\\]+$/, '')}`;
         const busy = state.busyItemIds.has(clearKey)
           || state.busyItemIds.has(reviveKey)
           || state.busyItemIds.has(syncKey);

@@ -4,57 +4,121 @@
  * queue limits bound each transport frame and never refuse command execution.
  * Loaded synchronously by the worker; no Chrome, network or timer dependency.
  */
+
+// Protocol ceiling matching `tofu_browser::bridge::MAX_POLL_BODY_BYTES` (4 MiB)
+// enforced on both POST /api/browser/poll and WebSocketConfig in routes/browser/ws.rs.
+const BRIDGE_MAX_POLL_BODY_BYTES = 4 * 1024 * 1024;
+const BRIDGE_POLL_ENVELOPE_RESERVE_BYTES = 256 * 1024;
+const BRIDGE_OUTBOX_MAX_BYTES = BRIDGE_MAX_POLL_BODY_BYTES - BRIDGE_POLL_ENVELOPE_RESERVE_BYTES;
+
 class BrowserResultOutbox {
-  constructor({maxResults = 32, maxBytes = 12 * 1024 * 1024, sessionStorage = null, storageKey = 'tofuBridgeResultOutbox'} = {}) {
+  constructor({
+    maxResults = 32,
+    maxBytes = BRIDGE_OUTBOX_MAX_BYTES,
+    sessionStorage = null,
+    storageKey = 'tofuBridgeResultOutbox',
+  } = {}) {
     this.maxResults = maxResults;
-    this.maxBytes = maxBytes;
-    this.oversizeError = `Browser command result exceeded the ${maxBytes / (1024 * 1024)} MiB poll transport limit`;
+    this.maxBytes = Math.min(maxBytes, BRIDGE_OUTBOX_MAX_BYTES);
+    const mib = this.maxBytes / (1024 * 1024);
+    const mibLabel = Number.isInteger(mib) ? String(mib) : mib.toFixed(2);
+    this.oversizeError = `Browser command result exceeded the ${mibLabel} MiB poll transport limit`;
     this.scopes = new Map();
     this.activeScope = null;
     this.encoder = new TextEncoder();
     this.sessionStorage = sessionStorage;
     this.storageKey = storageKey;
+    // Never overwrite chrome.storage.session before startup restore finishes,
+    // or an empty cold-wake poll would wipe pre-crash unacknowledged receipts.
+    this._restored = !sessionStorage || typeof sessionStorage.get !== 'function';
+    this._dirtyBeforeRestore = false;
+    this._restorePromise = null;
+  }
+
+  _createScope() {
+    return { pending: [], leased: 0, leasedReceipts: new Set(), batchMax: this.maxResults };
   }
 
   persist() {
     if (!this.sessionStorage || typeof this.sessionStorage.set !== 'function') return;
+    if (!this._restored) {
+      this._dirtyBeforeRestore = true;
+      return;
+    }
     try {
       const snapshot = {};
       for (const [key, scope] of this.scopes) {
-        if (scope.pending.length > 0) {
+        const combined = [];
+        const seenIds = new Set();
+        for (const receiptItems of scope.leasedReceipts) {
+          for (const item of receiptItems) {
+            if (!item || !item.id || seenIds.has(item.id)) continue;
+            seenIds.add(item.id);
+            combined.push(item);
+            if (combined.length >= this.maxResults) break;
+          }
+          if (combined.length >= this.maxResults) break;
+        }
+        for (const item of scope.pending) {
+          if (combined.length >= this.maxResults) break;
+          if (!item || !item.id || seenIds.has(item.id)) continue;
+          seenIds.add(item.id);
+          combined.push(item);
+        }
+        if (combined.length > 0) {
           // Bound persisted replay payload to stay well under chrome.storage.session 10 MiB cap.
-          snapshot[key] = scope.pending.slice(0, this.maxResults);
+          snapshot[key] = combined;
         }
       }
       void Promise.resolve(this.sessionStorage.set({[this.storageKey]: snapshot})).catch(() => {});
     } catch (_) {}
   }
 
-  async restore() {
-    if (!this.sessionStorage || typeof this.sessionStorage.get !== 'function') return 0;
-    try {
-      const data = await this.sessionStorage.get(this.storageKey);
-      const snapshot = data && data[this.storageKey];
-      if (!snapshot || typeof snapshot !== 'object') return 0;
+  restore() {
+    if (this._restorePromise) return this._restorePromise;
+    if (!this.sessionStorage || typeof this.sessionStorage.get !== 'function') {
+      this._restored = true;
+      return Promise.resolve(0);
+    }
+    this._restorePromise = (async () => {
       let restored = 0;
-      for (const [key, items] of Object.entries(snapshot)) {
-        if (!Array.isArray(items) || !items.length) continue;
-        if (!this.scopes.has(key)) {
-          this.scopes.set(key, {pending: [], leased: 0, batchMax: this.maxResults});
-        }
-        const scope = this.scopes.get(key);
-        const existingIds = new Set(scope.pending.map(item => item && item.id));
-        for (const item of items) {
-          if (item && item.id && !existingIds.has(item.id)) {
-            scope.pending.push(item);
-            restored += 1;
+      try {
+        const data = await this.sessionStorage.get(this.storageKey);
+        const snapshot = data && data[this.storageKey];
+        if (snapshot && typeof snapshot === 'object') {
+          for (const [key, items] of Object.entries(snapshot)) {
+            if (!Array.isArray(items) || !items.length) continue;
+            if (!this.scopes.has(key)) {
+              this.scopes.set(key, this._createScope());
+            }
+            const scope = this.scopes.get(key);
+            const existingIds = new Set(scope.pending.map(item => item && item.id));
+            for (const receiptItems of scope.leasedReceipts) {
+              for (const item of receiptItems) {
+                if (item && item.id) existingIds.add(item.id);
+              }
+            }
+            for (const item of items) {
+              if (item && item.id && !existingIds.has(item.id)) {
+                scope.pending.push(item);
+                existingIds.add(item.id);
+                restored += 1;
+              }
+            }
           }
+        }
+      } catch (_) {
+        // Storage read failure must not block future persistence.
+      } finally {
+        this._restored = true;
+        if (this._dirtyBeforeRestore) {
+          this._dirtyBeforeRestore = false;
+          this.persist();
         }
       }
       return restored;
-    } catch (_) {
-      return 0;
-    }
+    })();
+    return this._restorePromise;
   }
 
   scopeKey(connection) {
@@ -75,7 +139,7 @@ class BrowserResultOutbox {
   scope(connection) {
     const key = this.scopeKey(connection);
     if (!this.scopes.has(key)) {
-      this.scopes.set(key, {pending: [], leased: 0, batchMax: this.maxResults});
+      this.scopes.set(key, this._createScope());
     }
     return this.scopes.get(key);
   }
@@ -89,6 +153,12 @@ class BrowserResultOutbox {
     let count = 0;
     for (const scope of this.scopes.values()) count += scope.pending.length + scope.leased;
     return count;
+  }
+
+  pendingCount(connection) {
+    const key = this.scopeKey(connection);
+    const scope = this.scopes.get(key);
+    return scope ? scope.pending.length : 0;
   }
 
   compact(candidate) {
@@ -123,11 +193,13 @@ class BrowserResultOutbox {
     const scope = this.scope(connection);
     const items = this.take(scope);
     scope.leased += items.length;
+    if (items.length > 0) scope.leasedReceipts.add(items);
     let open = true;
     const settle = replay => {
       if (!open) return false;
       open = false;
       scope.leased -= items.length;
+      scope.leasedReceipts.delete(items);
       if (replay) scope.pending.unshift(...replay);
       this.prune();
       this.persist();
@@ -153,4 +225,13 @@ class BrowserResultOutbox {
       },
     });
   }
+}
+
+if (typeof module !== 'undefined' && module.exports) {
+  module.exports = {
+    BrowserResultOutbox,
+    BRIDGE_MAX_POLL_BODY_BYTES,
+    BRIDGE_POLL_ENVELOPE_RESERVE_BYTES,
+    BRIDGE_OUTBOX_MAX_BYTES,
+  };
 }

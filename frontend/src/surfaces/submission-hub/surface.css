@@ -1,5 +1,5 @@
 /* DDL Smart Submission Hub surface — strict token-only styles (zero raw hex, zero raw px, zero [data-theme], zero !important). */
-.sh-shell {
+.sh-shell[data-part="submission-hub"] {
   display: flex;
   flex-direction: column;
   height: 100%;
@@ -8,7 +8,7 @@
   font-family: var(--font-ui);
   background: transparent;
 }
-.sh-shell[data-variant="modal"] {
+.sh-shell[data-part="submission-hub"][data-variant="modal"] {
   background: var(--surface-elevated);
   border-radius: var(--radius);
   overflow: hidden;
@@ -36,7 +36,7 @@
   overflow: hidden;
 }
 
-.sh-header {
+.sh-shell[data-part="submission-hub"] .sh-header {
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -46,24 +46,24 @@
   background: var(--surface-panel);
   flex-shrink: 0;
 }
-.sh-header-titles {
+.sh-shell[data-part="submission-hub"] .sh-header-titles {
   display: flex;
   flex-direction: column;
   gap: var(--space-0-5);
   min-width: 0;
 }
-.sh-title {
+.sh-shell[data-part="submission-hub"] .sh-title {
   margin: var(--space-0);
   font-size: var(--font-size-lg);
   font-weight: var(--weight-semibold);
   line-height: var(--leading-tight);
 }
-.sh-subtitle {
+.sh-shell[data-part="submission-hub"] .sh-subtitle {
   font-size: var(--font-size-xs);
   color: var(--text-secondary);
   line-height: var(--leading-title);
 }
-.sh-header-actions {
+.sh-shell[data-part="submission-hub"] .sh-header-actions {
   display: inline-flex;
   align-items: center;
   gap: var(--space-1-5);
@@ -129,7 +129,7 @@
   color: var(--warning-text);
 }
 
-.sh-body {
+.sh-shell[data-part="submission-hub"] .sh-body {
   display: flex;
   flex-direction: column;
   gap: var(--space-3);

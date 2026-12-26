@@ -1238,6 +1238,7 @@ fn a_current_binary_lands_into_a_checkout_that_carries_the_landing_source() {
         root,
         "topic",
         PublicationMode::Publish,
+        &LandOptions::default(),
         &env,
         &SourcePin::running(),
     )
@@ -1260,6 +1261,7 @@ fn accepted_land_enqueues_the_green_spine_regression_sweep_once_per_commit() {
         root,
         "topic",
         PublicationMode::Publish,
+        &LandOptions::default(),
         &env,
         &SourcePin::running(),
     )
@@ -1312,6 +1314,7 @@ fn a_stale_binary_refuses_to_land_and_touches_nothing() {
         root,
         "topic",
         PublicationMode::Publish,
+        &LandOptions::default(),
         &env,
         &stale_pin(root),
     )

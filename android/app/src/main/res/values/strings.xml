@@ -173,7 +173,9 @@
     <string name="web_back_to_servers">Back to servers</string>
     <string name="web_no_app">No app can open this link</string>
     <string name="web_downloading">Downloading %1$s</string>
+    <string name="web_download_saved">Saved %1$s</string>
     <string name="web_download_failed">Download failed: %1$s</string>
+    <string name="web_download_unsupported">This download link cannot be saved</string>
     <string name="web_session_expired">Session expired — sign in again from the server list</string>
     <string name="web_cert_title">Certificate problem</string>
     <string name="web_cert_body">The server\'s certificate failed validation (%1$s). Proceed only if you trust this network.</string>
@@ -186,4 +188,11 @@
     <string name="diagnostics_copy_failed">Could not copy. Try sharing the report instead.</string>
     <string name="diagnostics_startup_failed">Tofu could not start</string>
     <string name="diagnostics_startup_help">Copy the diagnostic logs and send them to the maintainer.</string>
+    <string name="ssh_stop_action">Stop tunnel</string>
+    <string name="vault_unavailable_title">Saved passwords unavailable</string>
+    <string name="vault_unavailable_body">Android Keystore could not open the saved password vault. Local, SSO, and no-auth kernels still work. Reset saved passwords to recover without touching your servers or local data.</string>
+    <string name="vault_reset_action">Reset saved passwords</string>
+    <string name="vault_reset_confirm_title">Reset saved passwords?</string>
+    <string name="vault_reset_confirm_body">This clears only saved passwords so the encrypted vault can be recreated. Your saved servers, SSH keys, and local kernel data are kept.</string>
+    <string name="vault_reset_confirm_button">Reset passwords</string>
 </resources>

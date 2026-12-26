@@ -25,7 +25,7 @@ it('coalesces mobile keyboard geometry, preserves reader intent and retires ever
     expect(frames).toHaveLength(1);
     flush();
     expect(document.body.style.height).toBe('400px');
-    expect(input.scrollIntoView).toHaveBeenCalledTimes(1);
+    expect(input.scrollIntoView).not.toHaveBeenCalled();
     expect(follow).toHaveBeenCalledTimes(1);
     height = 800; visual.dispatchEvent(new Event('resize')); flush();
     expect(document.body.style.height).toBe('800px');
@@ -36,6 +36,48 @@ it('coalesces mobile keyboard geometry, preserves reader intent and retires ever
     expect(document.body.style.height).toBe(previous);
     expect(follow).toHaveBeenCalledTimes(2);
   } finally { dispose(); input.remove(); vi.restoreAllMocks(); vi.unstubAllGlobals(); }
+});
+
+it('ignores visualViewport height shrink caused by pinch-zoom (scale > 1.01)', () => {
+  const visual = new EventTarget() as VisualViewport;
+  let height = 800;
+  let scale = 1;
+  let offsetTop = 0;
+  Object.defineProperty(visual, 'height', { get: () => height });
+  Object.defineProperty(visual, 'scale', { get: () => scale });
+  Object.defineProperty(visual, 'offsetTop', { get: () => offsetTop });
+  vi.stubGlobal('visualViewport', visual);
+  const prevInnerHeight = Object.getOwnPropertyDescriptor(window, 'innerHeight');
+  Object.defineProperty(window, 'innerHeight', { value: 844, configurable: true, writable: true });
+  const frames: FrameRequestCallback[] = [];
+  vi.spyOn(window, 'requestAnimationFrame').mockImplementation(cb => { frames.push(cb); return frames.length; });
+  vi.spyOn(window, 'cancelAnimationFrame').mockImplementation(() => {});
+  const dispose = installViewportHeightGuard(window, document, { isMobileViewport: () => true });
+  const flush = () => frames.splice(0).forEach(cb => cb(0));
+  try {
+    expect(document.documentElement.style.getPropertyValue('--vh100')).toBe('800px');
+    // Pinch zoom to 2x shrinks visualViewport.height to 400; layout must NOT collapse.
+    scale = 2;
+    height = 400;
+    offsetTop = 120;
+    visual.dispatchEvent(new Event('resize'));
+    flush();
+    expect(document.documentElement.style.getPropertyValue('--vh100')).toBe('844px');
+    expect(document.documentElement.style.getPropertyValue('--vv-offset-top')).toBe('0px');
+    // Returning to scale 1 with virtual keyboard active applies visualViewport height & offset.
+    scale = 1;
+    height = 520;
+    offsetTop = 24;
+    visual.dispatchEvent(new Event('resize'));
+    flush();
+    expect(document.documentElement.style.getPropertyValue('--vh100')).toBe('520px');
+    expect(document.documentElement.style.getPropertyValue('--vv-offset-top')).toBe('24px');
+  } finally {
+    dispose();
+    if (prevInnerHeight) Object.defineProperty(window, 'innerHeight', prevInnerHeight);
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  }
 });
 
 it('applies initial viewport height once without scheduling a redundant post-boot frame, and still schedules on resize', () => {

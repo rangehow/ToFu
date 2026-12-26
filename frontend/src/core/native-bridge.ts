@@ -92,6 +92,86 @@ export function isGatewayAuthRejection(
   return false;
 }
 
+const SESSION_AUTH_PROBLEM_CODES = new Set([
+  'unauthorized',
+  'permission',
+  'session_expired',
+  'unauthenticated',
+  'authentication_required',
+  'auth_required',
+]);
+
+/**
+ * True when an HTTP failure indicates the browser's active session expired —
+ * either an outer gateway rejection (401/403) OR a ToFu RFC 7807 HTTP 401
+ * auth-required problem (`unauthorized`/`permission`/`session_expired`).
+ * Kept separate from `isGatewayAuthRejection` so Android WebView headless
+ * gateway re-login (`TofuNative.requestReauth`) remains scoped strictly to
+ * outer-gateway rejections while desktop/browser tabs still show the
+ * session-expired recovery banner on ToFu RFC 7807 401s.
+ */
+export function isSessionAuthExpired(
+  status: number,
+  envelope: unknown,
+  problem: unknown,
+): boolean {
+  if (isGatewayAuthRejection(status, envelope, problem)) return true;
+  if (status !== 401) return false;
+  if (problem && typeof problem === 'object') {
+    const code = String((problem as { code?: unknown }).code ?? '').trim().toLowerCase();
+    return !code || SESSION_AUTH_PROBLEM_CODES.has(code);
+  }
+  return false;
+}
+
+export interface VisibilityLikeDocument {
+  readonly hidden?: boolean;
+  readonly visibilityState?: DocumentVisibilityState | string;
+  readonly defaultView?: Window | null;
+}
+
+/**
+ * Single effective-hidden predicate combining native WebView background state
+ * (`window.__tofuEffectiveHidden`) with standard `Document.hidden` /
+ * `Document.visibilityState`. Prevents Android/iOS WebView backgrounding from
+ * reading `document.hidden === false` and firing foreground wake bursts.
+ */
+export function isDocumentEffectivelyHidden(
+  doc?: VisibilityLikeDocument | null,
+): boolean {
+  if (!doc) return false;
+  const view = doc.defaultView
+    ?? (typeof document !== 'undefined' && doc === document && typeof window !== 'undefined' ? window : null);
+  const nativeProbe = (view as (Window & { __tofuEffectiveHidden?: () => boolean }) | null)?.__tofuEffectiveHidden;
+  if (typeof nativeProbe === 'function') {
+    try {
+      if (nativeProbe() === true) return true;
+    } catch {
+      // Fall through to standard document visibility.
+    }
+  }
+  if (doc.visibilityState === 'hidden') return true;
+  if (doc.hidden === true) return true;
+  return false;
+}
+
+/** Adapter presenting effective visibility on the standard Document visibility surface. */
+export function createEffectiveVisibilityTarget(doc: Document): Pick<
+  Document,
+  'hidden' | 'visibilityState' | 'addEventListener' | 'removeEventListener'
+> {
+  return {
+    get hidden(): boolean {
+      return isDocumentEffectivelyHidden(doc);
+    },
+    get visibilityState(): DocumentVisibilityState {
+      return isDocumentEffectivelyHidden(doc) ? 'hidden' : 'visible';
+    },
+    addEventListener: doc.addEventListener.bind(doc),
+    removeEventListener: doc.removeEventListener.bind(doc),
+  };
+}
+
 function normalizeReason(value: unknown): string {
   const reason = typeof value === 'string' ? value.trim() : '';
   if (!reason) return 'unknown';

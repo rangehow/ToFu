@@ -86,7 +86,7 @@ Up to the first eight `pub mod` declarations from the crate's `lib.rs`.
 | `tofu-knowledge-studio` | `daily_report`, `error`, `knowledge`, `skills`, `util`, `zip_util` |
 | `tofu-manager` | `certification`, `child`, `datapaths`, `deploy_receipt`, `engine_control`, `envpolicy`, `execution_plan`, `fingerprint`, … |
 | `tofu-mcp` | `bridge`, `browser_credentials`, `callback`, `coerce`, `connector_guidance`, `errors`, `health_probe`, `host`, … |
-| `tofu-media-studio` | `common`, `generation`, `motion`, `slides` |
+| `tofu-media-studio` | `common`, `generation`, `motion`, `replay_policy`, `slides` |
 | `tofu-memory` | `contracts`, `frontmatter`, `fs_util`, `project_memory`, `redact`, `search`, `storage`, `working_facts` |
 | `tofu-model-routing` | `aa_index`, `auto_discovery`, `candidate`, `capability_rank`, `catalog`, `catalog_overlay`, `cli_catalog`, `controls`, … |
 | `tofu-node` | `autostart`, `cli`, `commands`, `companion`, `config`, `contract`, `host_identity`, `http`, … |
@@ -107,6 +107,6 @@ Up to the first eight `pub mod` declarations from the crate's `lib.rs`.
 | `tofu-storage-client` | `contract`, `policy`, `redaction`, `semantics`, `swarm_archive`, `trading_archive`, `trading_replay_job` |
 | `tofu-tasks` | `background`, `compaction_payload`, `external_runtime`, `message_builder`, `mode_identity`, `segments`, `snapshot_replay`, `tool_display`, … |
 | `tofu-trading` | `fees`, `ledger`, `market`, `metrics`, `reconcile`, `replay`, `risk`, `scenario`, … |
-| `tofu-turn-lifecycle` | `commitments`, `continuation`, `deliverables`, `diagnostic`, `domain_batch2_ops`, `error`, `mailbox_progress_ops`, `progress`, … |
+| `tofu-turn-lifecycle` | `board_patch`, `commitments`, `continuation`, `deliverables`, `diagnostic`, `domain_batch2_ops`, `error`, `mailbox_progress_ops`, … |
 | `tofu-visual` | `dom_qa`, `exemplars`, `grounding`, `icons`, `icons_extended`, `jury`, `math`, `region_patch`, … |
 | `tofu-xtask` | — |

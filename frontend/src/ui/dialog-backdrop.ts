@@ -18,10 +18,10 @@ export function bindDialogBackdrop(
     );
   };
   el.addEventListener('mousedown', event => {
-    pressedOutside = isOutsideDialog(event);
+    pressedOutside = event.target === el && isOutsideDialog(event);
   });
   el.addEventListener('click', event => {
-    if (pressedOutside && isOutsideDialog(event)) {
+    if (pressedOutside && event.target === el && isOutsideDialog(event)) {
       settle?.(null);
       el.close('');
     }

@@ -24,7 +24,16 @@ object TrustedWebBridge {
             (pagePath == basePath || pagePath.startsWith("$basePath/"))
     }
 
-    fun install(view: WebView, baseUrl: String, onReauth: (WebView, String) -> Unit, onDiagnostics: (String) -> Unit, diagnostics: DiagLog? = null) {
+    private const val MAX_BLOB_DOWNLOAD_CHARS = 32 * 1024 * 1024
+
+    fun install(
+        view: WebView,
+        baseUrl: String,
+        onReauth: (WebView, String) -> Unit,
+        onDiagnostics: (String) -> Unit,
+        diagnostics: DiagLog? = null,
+        onBlobDownload: ((fileName: String, mimeType: String, dataUrl: String) -> Unit)? = null,
+    ) {
         if (!WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER) ||
             !WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
             diagnostics?.record("W", "WebBridge", "WebView does not support scoped native channels; update WebView")
@@ -40,6 +49,23 @@ object TrustedWebBridge {
         WebViewCompat.addWebMessageListener(view, "TofuDiagChannel", setOf(origin)) { sender, message, source, main, _ ->
             if (message.type == WebMessageCompat.TYPE_STRING && accepts(baseUrl, sender.url, source.toString(), main)) {
                 onDiagnostics(message.data.orEmpty().take(1_048_576))
+            }
+        }
+        if (onBlobDownload != null) {
+            WebViewCompat.addWebMessageListener(view, "TofuDownloadChannel", setOf(origin)) { sender, message, source, main, _ ->
+                if (message.type == WebMessageCompat.TYPE_STRING && accepts(baseUrl, sender.url, source.toString(), main)) {
+                    val raw = message.data.orEmpty()
+                    if (raw.length <= MAX_BLOB_DOWNLOAD_CHARS) {
+                        val firstSep = raw.indexOf('\n')
+                        val secondSep = if (firstSep >= 0) raw.indexOf('\n', firstSep + 1) else -1
+                        if (firstSep > 0 && secondSep > firstSep) {
+                            val fileName = raw.substring(0, firstSep)
+                            val mimeType = raw.substring(firstSep + 1, secondSep)
+                            val dataUrl = raw.substring(secondSep + 1)
+                            onBlobDownload(fileName, mimeType, dataUrl)
+                        }
+                    }
+                }
             }
         }
         WebViewCompat.addDocumentStartJavaScript(view, """

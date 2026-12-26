@@ -48,4 +48,25 @@ final class CookieHeadersTests: XCTestCase {
             "n=v; Path=/app; Max-Age=5000"
         )
     }
+
+    func test_dash_dated_1970_logout_cookie_parses_expired_and_is_not_persisted() throws {
+        let cookie = try XCTUnwrap(TofuCookie.parse(
+            "code-server-session=; Expires=Thu, 01-Jan-1970 00:00:00 GMT; Path=/; HttpOnly",
+            nowMs: 1_700_000_000_000
+        ))
+        XCTAssertEqual(cookie.expiresAtMs, 0)
+        let header = CookieHeaders.toPersistentHeader(cookie, nowMs: 1_700_000_000_000)
+        XCTAssertTrue(header.contains("Max-Age=0"), header)
+        XCTAssertFalse(header.contains("Max-Age=\(CookieHeaders.persistSeconds)"), header)
+    }
+
+    func test_individual_headers_do_not_split_commas_inside_cookie_values() {
+        let combined = [
+            "prefs=a=1,b=2; Path=/; Secure, idp=tok; Expires=Wed, 28 Oct 2037 00:00:00 GMT; Path=/; HttpOnly"
+        ]
+        let split = CookieHeaders.individualHeaders(combined)
+        XCTAssertEqual(split.count, 2)
+        XCTAssertEqual(split[0], "prefs=a=1,b=2; Path=/; Secure")
+        XCTAssertEqual(split[1], "idp=tok; Expires=Wed, 28 Oct 2037 00:00:00 GMT; Path=/; HttpOnly")
+    }
 }

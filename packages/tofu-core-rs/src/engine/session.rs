@@ -2496,7 +2496,7 @@ impl Loop<'_> {
                         detail: detail.clone(),
                     };
                 }
-                if super::provider_wire::is_delivery_unknown_detail(detail) {
+                if super::delivery_fence::is_delivery_unknown_detail(detail) {
                     // The request was already delivered but its outcome is
                     // unknown; replaying could double-execute or double-bill.
                     // Never resend or enter the whole-turn retry budget.
@@ -2504,7 +2504,7 @@ impl Loop<'_> {
                     self.reset_live_text(round, &streamed, &streamed_thinking);
                     return RoundEnd::Failed {
                         finish_reason: "error".to_owned(),
-                        kind: "delivery_unknown".to_owned(),
+                        kind: super::delivery_fence::DELIVERY_UNKNOWN_ERROR_KIND.to_owned(),
                         detail: detail.clone(),
                     };
                 }

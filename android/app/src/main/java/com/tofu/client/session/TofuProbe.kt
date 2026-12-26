@@ -54,17 +54,23 @@ object TofuProbe {
 
     private val OK_FALSE = Regex(""""ok"\s*:\s*false""")
     private val ERROR_OBJECT = Regex(""""error"\s*:\s*\{""")
-    private val BOOT_ID = Regex(""""bootId"\s*:\s*\"""")
+    private val PROBLEM_URN = Regex(""""type"\s*:\s*"urn:tofu:problem:""")
+    private val BOOT_ID = Regex(""""bootId"\s*:\s*"[^"]+"""")
 
     /**
-     * Tofu's api_error envelope: ``{"ok":false,"error":{…}}`` (error is an
-     * OBJECT). The gateway's form ``{"error":"Unauthorized"}`` (error as a
-     * STRING) does NOT match — that asymmetry is the whole discrimination.
+     * Tofu's own auth/error envelopes:
+     * - legacy api_error: ``{"ok":false,"error":{…}}`` (error is a JSON OBJECT);
+     * - API v4 RFC 9457 Problem Details: ``{"type":"urn:tofu:problem:…",…}``.
+     * The gateway's form ``{"error":"Unauthorized"}`` (error as a STRING) does
+     * NOT match — that asymmetry is the whole discrimination.
      */
     fun isTofuErrorEnvelope(body: String?): Boolean =
-        body != null && OK_FALSE.containsMatchIn(body) && ERROR_OBJECT.containsMatchIn(body)
+        body != null && (
+            (OK_FALSE.containsMatchIn(body) && ERROR_OBJECT.containsMatchIn(body)) ||
+                PROBLEM_URN.containsMatchIn(body)
+            )
 
-    /** The positive Tofu signal from /api/health: a bootId field. */
+    /** The positive Tofu signal from /api/health: a non-empty bootId field. */
     fun hasBootId(body: String?): Boolean =
         body != null && BOOT_ID.containsMatchIn(body)
 

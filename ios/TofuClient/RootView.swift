@@ -2,22 +2,21 @@ import SwiftUI
 import TofuClientCore
 
 extension SQLiteProfileStore {
-    /// The store at its on-device location (Application Support), creating
-    /// the directory on first launch. Kept out of the core so `swift test`
-    /// never touches a filesystem layout.
-    static func openDefault() -> SQLiteProfileStore {
+    /// Open the persistent on-device SQLite store (Application Support),
+    /// returning any open failure explicitly instead of silently substituting
+    /// an in-memory database that discards user changes without warning.
+    static func openDefault() -> (store: SQLiteProfileStore, storageError: String?) {
         let support = FileManager.default.urls(
             for: .applicationSupportDirectory, in: .userDomainMask
         )[0]
-        try? FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
-        let path = support.appendingPathComponent("tofu-profiles.db").path
         do {
-            return try SQLiteProfileStore(path: path)
+            try FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
+            let path = support.appendingPathComponent("tofu-profiles.db").path
+            return (try SQLiteProfileStore(path: path), nil)
         } catch {
-            // A store that cannot open must not wedge the shell behind a
-            // crash loop: fall back to an in-memory database so the app
-            // still runs (profiles just won't persist this launch).
-            return try! SQLiteProfileStore(path: ":memory:")
+            let fallback = try! SQLiteProfileStore(path: ":memory:")
+            let message = "Saved servers could not be opened from storage (\(error.localizedDescription)). Changes won't persist until storage is available."
+            return (fallback, message)
         }
     }
 }
@@ -28,17 +27,30 @@ struct RootView: View {
 
     var body: some View {
         VStack(spacing: 0) {
+            if let storageError = model.storageError {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Storage unavailable").font(.headline)
+                    Text(storageError).font(.caption)
+                    Button("Retry storage") {
+                        Task { await model.retryStorage() }
+                    }
+                    .buttonStyle(.bordered)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding()
+                .background(Color.orange.opacity(0.14))
+            }
             if let pending = model.pendingConnection {
                 VStack(alignment: .leading, spacing: 8) {
                     Text("A connection link is ready to review.").font(.headline)
                     Text(ServerUrl.displayLabel(pending.baseUrl))
                         .font(.caption)
                         .foregroundStyle(.secondary)
-                    Text("Use link replaces this form, including its unsaved password. Nothing is saved or signed in until you choose Save.")
+                    Text(pendingExplanation)
                         .font(.caption)
                     HStack {
                         Button("Use link", action: model.usePendingConnection)
-                        Button("Keep form", action: model.keepCurrentForm)
+                        Button(model.screen == .addEdit ? "Keep form" : "Keep open", action: model.keepCurrentForm)
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -60,10 +72,19 @@ struct RootView: View {
                 WebScreenView(
                     profile: profile,
                     session: model.session,
+                    trustStore: model.trustStore,
                     onBack: model.backToList
                 )
+                .id(profile.id)
             }
         }
+    }
+
+    private var pendingExplanation: String {
+        if case .web = model.screen {
+            return "Use link leaves this server and opens the link for review. Nothing is saved or signed in until you choose Save."
+        }
+        return "Use link replaces this form, including its unsaved password. Nothing is saved or signed in until you choose Save."
     }
 }
 

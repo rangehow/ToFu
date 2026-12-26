@@ -790,35 +790,6 @@ fn autopilot_identity_contract(
     })
 }
 
-/// Creates missing managed workspace directories beneath `root`.
-/// Performs blocking `std::fs` calls and must only run inside `crate::spawn_blocking`
-/// (invoked from `handle_autopilot_kick`'s `spawn_blocking` closure below).
-fn ensure_autopilot_managed_dir(
-    root: &std::path::Path,
-    directory: &std::path::Path,
-) -> std::io::Result<()> {
-    let relative = directory
-        .strip_prefix(root)
-        .map_err(std::io::Error::other)?;
-    let mut current = root.to_path_buf();
-    for part in relative.components() {
-        let std::path::Component::Normal(part) = part else {
-            return Err(std::io::Error::other("Invalid workspace path"));
-        };
-        current.push(part);
-        match std::fs::create_dir(&current) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                if !std::fs::symlink_metadata(&current)?.is_dir() {
-                    return Err(std::io::Error::other("Invalid workspace directory"));
-                }
-            }
-            Err(error) => return Err(error),
-        }
-    }
-    Ok(())
-}
-
 pub(super) async fn handle_autopilot_kick(
     routes: &NativeRoutes,
     method: &Method,
@@ -1063,36 +1034,29 @@ pub(super) async fn handle_autopilot_kick(
             "_turnPrincipalTenantId".to_owned(),
             Value::String(tenant_clone.as_deref().unwrap_or("").to_owned()),
         );
-        if let Ok(root) = data_dir.canonicalize() {
-            let tenant_root = root.join("conversation-tenants").join(
-                crate::routes::sha256_hex(tenant_clone.as_deref().unwrap_or_default().as_bytes()),
-            );
-            if let Ok(resolved) = tofu_conversation_sync::workspace::resolve_workspace_config(
-                &config,
-                &conv_id_clone,
-                Some(owner_id),
-                &tenant_root.to_string_lossy(),
-                true,
-            ) {
-                if let Some(ws_cfg) = resolved.get("config").and_then(Value::as_object).cloned() {
-                    config = ws_cfg;
-                    if let Some(workspace) = config.get("projectPath").and_then(Value::as_str).map(str::to_owned) {
-                        let ws_path = std::path::Path::new(&workspace);
-                        if ws_path.starts_with(&root) {
-                            let _ = ensure_autopilot_managed_dir(&root, ws_path);
-                        } else if ws_path.is_absolute() {
-                            if let Ok(canon) = ws_path.canonicalize() {
-                                if canon.is_dir() {
-                                    let canon_str = canon.to_string_lossy().into_owned();
-                                    config.insert("projectPath".to_owned(), Value::String(canon_str.clone()));
-                                    config.insert("workspace".to_owned(), Value::String(canon_str));
-                                }
-                            }
-                        }
-                    }
-                }
+        config = crate::routes::conversations::supervision::admission_shared::resolve_and_finalize_workspace(
+            &data_dir,
+            tenant_clone.as_deref(),
+            owner_id,
+            &conv_id_clone,
+            &config,
+            None,
+        )
+        .map_err(|err| match err {
+            crate::routes::conversations::supervision::admission_shared::AdmissionError::BadRequest(msg) => {
+                (StatusCode::BAD_REQUEST, "bad_request", msg)
             }
-        }
+            crate::routes::conversations::supervision::admission_shared::AdmissionError::TenantMismatch => (
+                StatusCode::FORBIDDEN,
+                "forbidden",
+                "Conversation tenant differs from the storage scope",
+            ),
+            crate::routes::conversations::supervision::admission_shared::AdmissionError::Unavailable => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "execution_host_unavailable",
+                "Conversation execution scope is unavailable",
+            ),
+        })?;
         config.insert(
             tofu_conversation_sync::command_policy::ATTEMPT_DISPATCH_REQUEST_STARTED_AT_MS_CONFIG_KEY
                 .to_owned(),

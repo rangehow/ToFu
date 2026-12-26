@@ -98,6 +98,7 @@ let catalogSyncing = false;
 let catalogNotice = '';
 let catalogError = '';
 let catalogRequestGeneration = 0;
+let catalogSyncFlight = 0;
 /** Selected kind chip; null shows every kind. */
 let kindFilter: string | null = null;
 
@@ -278,16 +279,19 @@ async function loadCloudCatalogStatus(): Promise<void> {
 
 async function triggerCloudCatalogSync(): Promise<void> {
   if (catalogSyncing) return;
-  const generation = ++catalogRequestGeneration;
+  const statusGeneration = ++catalogRequestGeneration;
+  const flight = ++catalogSyncFlight;
   catalogSyncing = true;
   catalogError = '';
   catalogNotice = '';
   render();
   try {
     const result = (await syncCloudCatalog()) as unknown as ExtendedCatalogSyncResult;
-    if (generation !== catalogRequestGeneration) return;
-    catalogStatus = result.status;
-    catalogLoaded = true;
+    if (statusGeneration === catalogRequestGeneration) {
+      catalogStatus = result.status;
+      catalogLoaded = true;
+    }
+    if (flight !== catalogSyncFlight) return;
     if (result.sync_outcome === 'updated') {
       catalogNotice = t('modelCatalog.cloud.updatedNotice', {
         version: result.status.catalog_version || '—',
@@ -330,10 +334,10 @@ async function triggerCloudCatalogSync(): Promise<void> {
       catalogNotice = t('modelCatalog.cloud.offlineFallbackNotice');
     }
   } catch (error) {
-    if (generation !== catalogRequestGeneration) return;
+    if (flight !== catalogSyncFlight) return;
     catalogError = errorMessage(error);
   } finally {
-    if (generation === catalogRequestGeneration) {
+    if (flight === catalogSyncFlight) {
       catalogSyncing = false;
       render();
     }
@@ -977,6 +981,7 @@ export function destroyModelCatalogPanel(): void {
   aaGuideOpen = false;
   aaError = '';
   catalogRequestGeneration += 1;
+  catalogSyncFlight += 1;
   catalogStatus = null;
   catalogLoaded = false;
   catalogSyncing = false;

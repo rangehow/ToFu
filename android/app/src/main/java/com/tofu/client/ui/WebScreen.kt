@@ -2,16 +2,18 @@ package com.tofu.client.ui
 
 import android.Manifest
 import android.annotation.SuppressLint
-import android.app.DownloadManager
 import android.content.ClipData
+import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.net.http.SslError
+import android.os.Build
 import android.os.Environment
 import android.os.Message
 import android.provider.MediaStore
+import android.util.Base64
 import android.util.Log
 import android.webkit.ConsoleMessage
 import android.webkit.CookieManager
@@ -39,6 +41,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -87,15 +90,21 @@ import com.tofu.client.session.InteractiveSso
 import com.tofu.client.session.ServerUrl
 import kotlinx.coroutines.Job
 import com.tofu.client.session.DiagLog
+import com.tofu.client.session.LocalKernelCookie
 import com.tofu.client.session.LoginResult
 import com.tofu.client.session.ReauthWebViewClient
 import com.tofu.client.session.SessionManager
 import com.tofu.client.ui.theme.TofuButtonShape
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
-
+import kotlinx.coroutines.withContext
+import org.json.JSONObject
 import java.io.File
+import java.io.IOException
+import java.io.OutputStream
+import java.net.URLDecoder
 
 /**
  * Hosts the Tofu SPA in a WebView for one active [profile].
@@ -132,59 +141,69 @@ private fun openExternal(ctx: Context, uri: Uri) {
     }
 }
 
-/**
- * Hand a WebView download to the system DownloadManager, forwarding the
- * session cookies — without them the gateway answers 401 and the "download"
- * saves the login page. The filename comes from Content-Disposition, falling
- * back to the URL path.
- */
-private fun downloadToSystem(
+/** Pending SAF download payload for API 26–28 (avoids WRITE_EXTERNAL_STORAGE / DownloadManager). */
+private sealed interface PendingSafDownload {
+    val fileName: String
+    val mimeType: String
+    data class Http(override val fileName: String, override val mimeType: String, val url: String) : PendingSafDownload
+    data class Bytes(override val fileName: String, override val mimeType: String, val bytes: ByteArray) : PendingSafDownload
+}
+
+private fun decodeDataUrl(dataUrl: String): Pair<String, ByteArray>? {
+    if (!dataUrl.startsWith("data:", ignoreCase = true)) return null
+    val comma = dataUrl.indexOf(',')
+    if (comma < 5) return null
+    val meta = dataUrl.substring(5, comma)
+    val payload = dataUrl.substring(comma + 1)
+    val parts = meta.split(';')
+    val mime = parts.firstOrNull()?.takeIf { it.isNotBlank() } ?: "application/octet-stream"
+    val isBase64 = parts.drop(1).any { it.equals("base64", ignoreCase = true) }
+    val bytes = try {
+        if (isBase64) Base64.decode(payload, Base64.DEFAULT)
+        else URLDecoder.decode(payload, "UTF-8").toByteArray(Charsets.UTF_8)
+    } catch (_: Exception) {
+        return null
+    }
+    return mime to bytes
+}
+
+private suspend fun writeToMediaStoreDownloads(
     ctx: Context,
-    url: String,
-    contentDisposition: String?,
-    mimeType: String?,
+    fileName: String,
+    mimeType: String,
+    writer: suspend (OutputStream) -> Unit,
 ) {
-    val fileName = URLUtil.guessFileName(url, contentDisposition, mimeType)
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+        throw IOException("MediaStore.Downloads requires API 29+")
+    }
+    val resolver = ctx.contentResolver
+    val values = ContentValues().apply {
+        put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)
+        put(MediaStore.MediaColumns.MIME_TYPE, mimeType)
+        put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+        put(MediaStore.MediaColumns.IS_PENDING, 1)
+    }
+    val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+        ?: throw IOException("Could not create download entry")
     try {
-        val request = DownloadManager.Request(Uri.parse(url))
-            .setTitle(fileName)
-            .setMimeType(mimeType ?: "application/octet-stream")
-            .setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, fileName)
-            .setNotificationVisibility(
-                DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED,
-            )
-        val cookies = CookieManager.getInstance().getCookie(url)
-        if (!cookies.isNullOrBlank()) request.addRequestHeader("Cookie", cookies)
-        (ctx.getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager).enqueue(request)
-        Toast.makeText(ctx, ctx.getString(R.string.web_downloading, fileName), Toast.LENGTH_SHORT).show()
+        val stream = resolver.openOutputStream(uri) ?: throw IOException("Could not open download stream")
+        stream.use { out -> writer(out) }
+        val done = ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }
+        resolver.update(uri, done, null, null)
     } catch (e: Exception) {
-        ctx.clientDiagnostics()?.exception("Download", e)
-        Log.w("TofuWebScreen", "download failed: ${e.javaClass.simpleName}")
-        Toast.makeText(
-            ctx, ctx.getString(R.string.web_download_failed, e.message.orEmpty()),
-            Toast.LENGTH_LONG,
-        ).show()
+        runCatching { resolver.delete(uri, null, null) }
+        throw e
     }
 }
 
-/** Accept tokens under which offering the camera makes sense. */
-private val IMAGE_ACCEPT_TOKENS = setOf(
-    "*/*", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".heic",
-)
-
-/**
- * Wrap the system picker in a chooser that also offers "take a photo" — a
- * phone's natural attachment is often a fresh picture. The capture lands at a
- * FileProvider uri parked in [pendingCameraUri]; the picker-result callback
- * maps an OK-with-no-data result onto it. Returns null when the camera can't
- * be staged (no cache dir / provider missing), in which case the plain picker
- * intent is used instead.
- */
 private fun buildChooserWithCamera(
     ctx: Context,
     picker: Intent,
     pendingCameraUri: Array<Uri?>,
+    pendingCameraFile: Array<File?>,
 ): Intent? {
+    pendingCameraFile[0]?.let { runCatching { it.delete() } }
+    pendingCameraFile[0] = null
     val photoFile = try {
         File.createTempFile("tofu_capture_", ".jpg", ctx.cacheDir)
     } catch (e: Exception) {
@@ -195,6 +214,7 @@ private fun buildChooserWithCamera(
     val uri = try {
         FileProvider.getUriForFile(ctx, "${ctx.packageName}.fileprovider", photoFile)
     } catch (e: Exception) {
+        runCatching { photoFile.delete() }
         ctx.clientDiagnostics()?.exception("FileProvider", e)
         Log.w("TofuFileChooser", "FileProvider unavailable: ${e.javaClass.simpleName}")
         return null
@@ -205,6 +225,7 @@ private fun buildChooserWithCamera(
     // Choosers propagate grants via ClipData, not intent flags, on many OEMs.
     capture.clipData = ClipData.newUri(ctx.contentResolver, "capture", uri)
     pendingCameraUri[0] = uri
+    pendingCameraFile[0] = photoFile
     return Intent.createChooser(picker, null).putExtra(
         Intent.EXTRA_INITIAL_INTENTS, arrayOf(capture),
     )
@@ -231,22 +252,30 @@ private fun collectWebDiagnostics(wv: WebView?) {
     if (wv == null) return
     val js = """
         (function(){
+          if (typeof window.TofuDiag === 'undefined' || !window.TofuDiag || typeof window.TofuDiag.deliver !== 'function') {
+            return;
+          }
           try {
             if (typeof window.__tofuCollectDiagnostics !== 'function') {
-              TofuDiag.deliver('{"error":"diagnostics collector missing — web build predates diag_collect.js; Refresh once on a newer server build"}');
+              window.TofuDiag.deliver('{"error":"diagnostics collector missing — web build predates diag_collect.js; Refresh once on a newer server build"}');
               return;
             }
             Promise.resolve(window.__tofuCollectDiagnostics()).then(
-              function(s){ TofuDiag.deliver(String(s)); },
-              function(e){ TofuDiag.deliver('{"error":"collector rejected: '+(e&&e.message||e)+'"}'); }
+              function(s){ window.TofuDiag.deliver(String(s)); },
+              function(e){ window.TofuDiag.deliver('{"error":"collector rejected: '+(e&&e.message||e)+'"}'); }
             );
           } catch (e) {
-            TofuDiag.deliver('{"error":"collector threw: '+(e&&e.message||e)+'"}');
+            window.TofuDiag.deliver('{"error":"collector threw: '+(e&&e.message||e)+'"}');
           }
         })();
     """.trimIndent()
     wv.evaluateJavascript(js, null)
 }
+
+/** Accept tokens under which offering the camera makes sense. */
+private val IMAGE_ACCEPT_TOKENS = setOf(
+    "*/*", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".heic",
+)
 
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
@@ -262,6 +291,8 @@ fun WebScreen(
     val webRef = remember { arrayOfNulls<WebView>(1) }
     val verificationJob = remember { arrayOfNulls<Job>(1) }
     val reauthJob = remember { arrayOfNulls<Job>(1) }
+    val downloadJob = remember { arrayOfNulls<Job>(1) }
+    val currentHidden = remember { booleanArrayOf(false) }
 
     // Load progress (0..100) from the chrome client. A WebView shell has no
     // browser chrome, so without this the screen is blank-then-content with no
@@ -269,14 +300,13 @@ fun WebScreen(
     // the Shanghai server. The overlay hides once the first paint lands.
     var progress by remember(profile.id) { mutableIntStateOf(0) }
     var firstLoadDone by remember(profile.id) { mutableStateOf(false) }
+    var toolsOpen by remember(profile.id) { mutableStateOf(false) }
 
-
-    // A parked TLS failure from ReauthWebViewClient, awaiting the user's
-    // proceed-once / cancel decision. NEVER auto-proceeded — the app holds
-    // credentials, so a silent proceed would make a hostile network
-    // indistinguishable from the self-hosted server it protects.
-    var sslErrorState by remember {
-        mutableStateOf<Pair<SslErrorHandler, String>?>(null)
+    // FIFO queue of parked TLS failures from ReauthWebViewClient, awaiting the
+    // user's proceed-once / cancel decision. Overlapping challenges are queued
+    // rather than overwriting an uncalled SslErrorHandler.
+    var sslErrorQueue by remember(profile.id) {
+        mutableStateOf<List<Pair<SslErrorHandler, String>>>(emptyList())
     }
 
     // A main-frame load failure parked by ReauthWebViewClient (transport error
@@ -290,6 +320,130 @@ fun WebScreen(
     // even when a load failed) and merged into whatever action the user takes.
     var reportOpen by remember(profile.id) { mutableStateOf(false) }
     var webDiagnostics by remember { mutableStateOf<String?>(null) }
+
+    // Safe downloads on API 26–28 use SAF CreateDocument (no WRITE_EXTERNAL_STORAGE);
+    // API 29+ streams straight to MediaStore.Downloads inside the app's OkHttp boundary.
+    val pendingSafDownload = remember { arrayOfNulls<PendingSafDownload>(1) }
+    val createDocumentLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("*/*"),
+    ) { targetUri ->
+        val pending = pendingSafDownload[0]
+        pendingSafDownload[0] = null
+        if (targetUri == null || pending == null) return@rememberLauncherForActivityResult
+        Toast.makeText(context, context.getString(R.string.web_downloading, pending.fileName), Toast.LENGTH_SHORT).show()
+        downloadJob[0] = scope.launch(Dispatchers.IO) {
+            try {
+                val out = context.contentResolver.openOutputStream(targetUri)
+                    ?: throw IOException("Could not open destination")
+                out.use { stream ->
+                    when (pending) {
+                        is PendingSafDownload.Http -> session.downloadToStream(profile, pending.url, stream)
+                        is PendingSafDownload.Bytes -> { stream.write(pending.bytes); stream.flush() }
+                    }
+                }
+                withContext(Dispatchers.Main) {
+                    Toast.makeText(context, context.getString(R.string.web_download_saved, pending.fileName), Toast.LENGTH_SHORT).show()
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                diag.exception("Download", e)
+                withContext(Dispatchers.Main) {
+                    Toast.makeText(
+                        context,
+                        context.getString(R.string.web_download_failed, e.message.orEmpty()),
+                        Toast.LENGTH_LONG,
+                    ).show()
+                }
+            }
+        }
+    }
+
+    fun startHttpDownload(url: String, contentDisposition: String?, mimeType: String?) {
+        if (!LocalKernelCookie.webViewMayLoad(profile, url)) {
+            diag.record("W", "Download", "blocked download from reserved loopback host")
+            Toast.makeText(context, context.getString(R.string.web_download_unsupported), Toast.LENGTH_SHORT).show()
+            return
+        }
+        val fileName = URLUtil.guessFileName(url, contentDisposition, mimeType)
+        val effectiveMime = mimeType?.takeIf { it.isNotBlank() } ?: "application/octet-stream"
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            pendingSafDownload[0] = PendingSafDownload.Http(fileName, effectiveMime, url)
+            try {
+                createDocumentLauncher.launch(fileName)
+            } catch (e: Exception) {
+                pendingSafDownload[0] = null
+                diag.exception("Download", e)
+                Toast.makeText(context, context.getString(R.string.web_download_failed, e.message.orEmpty()), Toast.LENGTH_LONG).show()
+            }
+            return
+        }
+        Toast.makeText(context, context.getString(R.string.web_downloading, fileName), Toast.LENGTH_SHORT).show()
+        downloadJob[0] = scope.launch(Dispatchers.IO) {
+            try {
+                writeToMediaStoreDownloads(context, fileName, effectiveMime) { stream ->
+                    session.downloadToStream(profile, url, stream)
+                }
+                withContext(Dispatchers.Main) {
+                    Toast.makeText(context, context.getString(R.string.web_download_saved, fileName), Toast.LENGTH_SHORT).show()
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                diag.exception("Download", e)
+                withContext(Dispatchers.Main) {
+                    Toast.makeText(
+                        context,
+                        context.getString(R.string.web_download_failed, e.message.orEmpty()),
+                        Toast.LENGTH_LONG,
+                    ).show()
+                }
+            }
+        }
+    }
+
+    fun saveDecodedDataUrl(fileName: String, fallbackMime: String?, dataUrl: String) {
+        val decoded = decodeDataUrl(dataUrl)
+        if (decoded == null) {
+            Toast.makeText(context, context.getString(R.string.web_download_unsupported), Toast.LENGTH_SHORT).show()
+            return
+        }
+        val (detectedMime, bytes) = decoded
+        val effectiveMime = fallbackMime?.takeIf { it.isNotBlank() } ?: detectedMime
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            pendingSafDownload[0] = PendingSafDownload.Bytes(fileName, effectiveMime, bytes)
+            try {
+                createDocumentLauncher.launch(fileName)
+            } catch (e: Exception) {
+                pendingSafDownload[0] = null
+                diag.exception("Download", e)
+                Toast.makeText(context, context.getString(R.string.web_download_failed, e.message.orEmpty()), Toast.LENGTH_LONG).show()
+            }
+            return
+        }
+        downloadJob[0] = scope.launch(Dispatchers.IO) {
+            try {
+                writeToMediaStoreDownloads(context, fileName, effectiveMime) { stream ->
+                    stream.write(bytes)
+                    stream.flush()
+                }
+                withContext(Dispatchers.Main) {
+                    Toast.makeText(context, context.getString(R.string.web_download_saved, fileName), Toast.LENGTH_SHORT).show()
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                diag.exception("Download", e)
+                withContext(Dispatchers.Main) {
+                    Toast.makeText(
+                        context,
+                        context.getString(R.string.web_download_failed, e.message.orEmpty()),
+                        Toast.LENGTH_LONG,
+                    ).show()
+                }
+            }
+        }
+    }
 
     // A getUserMedia() request that arrived before the runtime RECORD_AUDIO
     // permission was granted, parked here until micLauncher returns a result.
@@ -314,9 +468,10 @@ fun WebScreen(
     // selected URIs, or null on cancel); leaving it pending permanently wedges
     // the <input> so it can never reopen.
     val pendingFileCallback = remember { arrayOfNulls<ValueCallback<Array<Uri>>>(1) }
-    // FileProvider uri of an in-flight camera capture offered alongside the
-    // picker (see buildChooserWithCamera); consumed below on OK-with-no-data.
+    // FileProvider uri + staged File of an in-flight camera capture offered alongside
+    // the picker (see buildChooserWithCamera); consumed below on OK-with-no-data.
     val pendingCameraUri = remember { arrayOfNulls<Uri>(1) }
+    val pendingCameraFile = remember { arrayOfNulls<File>(1) }
     val fileChooserLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.StartActivityForResult(),
     ) { result ->
@@ -325,6 +480,9 @@ fun WebScreen(
         pendingFileCallback[0] = null
         val cameraUri = pendingCameraUri[0]
         pendingCameraUri[0] = null
+        val cameraFile = pendingCameraFile[0]
+        pendingCameraFile[0] = null
+        var usedCameraFile = false
         if (cb != null) {
             val uris = if (result.resultCode == android.app.Activity.RESULT_OK) {
                 val data = result.data
@@ -338,7 +496,10 @@ fun WebScreen(
                     clip != null -> Array(clip.itemCount) { clip.getItemAt(it).uri }
                     // Camera capture: OK with NO Intent payload — the photo
                     // sits at the FileProvider uri minted for the chooser.
-                    data == null && cameraUri != null -> arrayOf(cameraUri)
+                    data == null && cameraUri != null -> {
+                        usedCameraFile = true
+                        arrayOf(cameraUri)
+                    }
                     else -> WebChromeClient.FileChooserParams.parseResult(
                         result.resultCode, data,
                     )
@@ -347,6 +508,31 @@ fun WebScreen(
                 null
             }
             cb.onReceiveValue(uris)
+        }
+        if (!usedCameraFile) {
+            cameraFile?.let { runCatching { it.delete() } }
+        }
+    }
+
+    fun releasePendingCallbacks() {
+        pendingFileCallback[0]?.let { cb ->
+            pendingFileCallback[0] = null
+            runCatching { cb.onReceiveValue(null) }
+        }
+        pendingCameraUri[0] = null
+        pendingCameraFile[0]?.let { f ->
+            pendingCameraFile[0] = null
+            runCatching { f.delete() }
+        }
+        pendingMicRequest[0]?.let { req ->
+            pendingMicRequest[0] = null
+            runCatching { req.deny() }
+        }
+        pendingSafDownload[0] = null
+        if (sslErrorQueue.isNotEmpty()) {
+            val pending = sslErrorQueue
+            sslErrorQueue = emptyList()
+            pending.forEach { (handler, _) -> runCatching { handler.cancel() } }
         }
     }
 
@@ -365,6 +551,7 @@ fun WebScreen(
                 Lifecycle.Event.ON_START -> false
                 else -> return@LifecycleEventObserver
             }
+            currentHidden[0] = hidden
             webRef[0]?.evaluateJavascript(
                 "(function(){try{document.dispatchEvent(new CustomEvent(" +
                     "'tofu:native-visibility',{detail:{hidden:$hidden}}));}catch(e){}})()",
@@ -372,20 +559,32 @@ fun WebScreen(
             )
         }
         lifecycleOwner.lifecycle.addObserver(observer)
-        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            releasePendingCallbacks()
+        }
     }
     BackHandler {
+        val popup = authPopup
         val wv = webRef[0]
-        if (wv != null && wv.canGoBack()) wv.goBack() else onBack()
+        when {
+            reportOpen -> reportOpen = false
+            toolsOpen -> toolsOpen = false
+            popup != null -> {
+                if (popup.canGoBack()) popup.goBack() else authPopup = null
+            }
+            loadFailure != null -> onBack()
+            wv != null && wv.canGoBack() -> wv.goBack()
+            else -> onBack()
+        }
     }
 
     Box(Modifier.fillMaxSize()) {
         AndroidView(
-            // The activity is edge-to-edge, so without a bottom inset the
-            // gesture-nav bar overlaps the SPA's composer — the one control the
-            // user needs most. The status bar is NOT inset: the SPA paints its
-            // own dark header there, which reads better full-bleed.
-            modifier = Modifier.fillMaxSize().navigationBarsPadding(),
+            // Edge-to-edge activity: apply BOTH navigation-bar and IME insets
+            // so opening the software keyboard pushes the SPA chat composer
+            // cleanly above the keyboard instead of hiding it underneath.
+            modifier = Modifier.fillMaxSize().navigationBarsPadding().imePadding(),
             factory = { ctx ->
                 WebView(ctx).apply {
                     webRef[0] = this
@@ -404,6 +603,9 @@ fun WebScreen(
                         onReauth = { sender, reason ->
                             if (webRef[0] === sender) (sender.webViewClient as? ReauthWebViewClient)?.requestReauth(sender, reason)
                         },
+                        onBlobDownload = { fileName, mimeType, dataUrl ->
+                            if (webRef[0] === this@apply) saveDecodedDataUrl(fileName, mimeType, dataUrl)
+                        },
                     )
                     settings.javaScriptEnabled = true
                     settings.domStorageEnabled = true        // Tofu uses localStorage/IndexedDB
@@ -411,11 +613,47 @@ fun WebScreen(
                     settings.databaseEnabled = true
                     settings.cacheMode = android.webkit.WebSettings.LOAD_DEFAULT
 
-                    // Download links (export buttons, log downloads) are dead in
-                    // a bare WebView — hand them to DownloadManager WITH the
-                    // session cookies, or the gateway 401s the fetch.
+                    // Safe app-owned downloads: handles blob:/data:/http(s) without
+                    // crashing DownloadManager, leaking cookies, or requiring
+                    // WRITE_EXTERNAL_STORAGE on API 26–28.
                     setDownloadListener { url, _, contentDisposition, mimeType, _ ->
-                        downloadToSystem(ctx, url, contentDisposition, mimeType)
+                        val lower = url.lowercase()
+                        when {
+                            lower.startsWith("http://") || lower.startsWith("https://") ->
+                                startHttpDownload(url, contentDisposition, mimeType)
+                            lower.startsWith("data:") -> {
+                                val fileName = URLUtil.guessFileName(url, contentDisposition, mimeType)
+                                saveDecodedDataUrl(fileName, mimeType, url)
+                            }
+                            lower.startsWith("blob:") -> {
+                                val fileName = URLUtil.guessFileName(url, contentDisposition, mimeType)
+                                val safeMime = mimeType?.takeIf { it.isNotBlank() } ?: "application/octet-stream"
+                                val js = """
+                                    (function(){
+                                      if (typeof TofuDownloadChannel === 'undefined') { return 'no-bridge'; }
+                                      fetch(${JSONObject.quote(url)})
+                                        .then(function(r){ return r.blob(); })
+                                        .then(function(b){
+                                          var fr = new FileReader();
+                                          fr.onloadend = function(){
+                                            if (typeof fr.result === 'string') {
+                                              TofuDownloadChannel.postMessage(${JSONObject.quote(fileName)} + '\n' + (b.type || ${JSONObject.quote(safeMime)}) + '\n' + fr.result);
+                                            }
+                                          };
+                                          fr.readAsDataURL(b);
+                                        })
+                                        .catch(function(){});
+                                      return 'ok';
+                                    })();
+                                """.trimIndent()
+                                this@apply.evaluateJavascript(js) { res ->
+                                    if (res == "\"no-bridge\"") {
+                                        Toast.makeText(ctx, ctx.getString(R.string.web_download_unsupported), Toast.LENGTH_SHORT).show()
+                                    }
+                                }
+                            }
+                            else -> Toast.makeText(ctx, ctx.getString(R.string.web_download_unsupported), Toast.LENGTH_SHORT).show()
+                        }
                     }
                     // Honor the SPA's <meta viewport width=device-width> exactly
                     // like Chrome. Without useWideViewPort the WebView ignores
@@ -555,7 +793,7 @@ fun WebScreen(
                                 t.startsWith("image/") || t in IMAGE_ACCEPT_TOKENS
                             }
                             val launchIntent = if (wantsImages) {
-                                buildChooserWithCamera(ctx, intent, pendingCameraUri) ?: intent
+                                buildChooserWithCamera(ctx, intent, pendingCameraUri, pendingCameraFile) ?: intent
                             } else {
                                 intent
                             }
@@ -567,6 +805,8 @@ fun WebScreen(
                                 Log.w("TofuFileChooser", "launch failed: ${e.javaClass.simpleName}")
                                 pendingFileCallback[0] = null
                                 pendingCameraUri[0] = null
+                                pendingCameraFile[0]?.let { runCatching { it.delete() } }
+                                pendingCameraFile[0] = null
                                 filePathCallback.onReceiveValue(null)
                                 false
                             }
@@ -592,8 +832,8 @@ fun WebScreen(
                             if (held) {
                                 request.grant(arrayOf(PermissionRequest.RESOURCE_AUDIO_CAPTURE))
                             } else {
-                                // Park the request and prompt; micLauncher's
-                                // callback grants or denies once the user decides.
+                                // Deny any superseded pending request so JS Promises never hang forever.
+                                pendingMicRequest[0]?.let { previous -> runCatching { previous.deny() } }
                                 pendingMicRequest[0] = request
                                 micLauncher.launch(Manifest.permission.RECORD_AUDIO)
                             }
@@ -603,25 +843,41 @@ fun WebScreen(
                     val client = ReauthWebViewClient(
                         profile, diagnostics = diag,
                         onReauth = { view ->
+                            reauthJob[0]?.cancel()
                             reauthJob[0] = scope.launch(Dispatchers.Main) {
-                                val result = session.login(profile)
-                                if (webRef[0] !== view) return@launch
                                 val authClient = view.webViewClient as? ReauthWebViewClient
-                                when (result) {
-                                    is LoginResult.Success -> view.reload()
-                                    is LoginResult.Incompatible -> loadFailure = result.message
-                                    is LoginResult.NeedsInteractiveSso -> {
-                                        authClient?.beginInteractiveAuth()
-                                        view.loadUrl(profile.baseUrl)
+                                var settled = false
+                                try {
+                                    val result = session.login(profile)
+                                    if (webRef[0] !== view) return@launch
+                                    when (result) {
+                                        is LoginResult.Success -> view.reload()
+                                        is LoginResult.Incompatible -> loadFailure = result.message
+                                        is LoginResult.NeedsInteractiveSso -> {
+                                            authClient?.beginInteractiveAuth()
+                                            view.loadUrl(profile.baseUrl)
+                                        }
+                                        else -> Unit
                                     }
-                                    else -> Unit
+                                    settled = true
+                                    authClient?.reauthSettled(
+                                        succeeded = InteractiveSso.shouldOpenWebView(result),
+                                        fatal = result is LoginResult.BadCredentials,
+                                    )
+                                    diag.record(
+                                        if (result is LoginResult.Success) "I" else "W",
+                                        "TofuAuth",
+                                        "headless re-auth: ${result.javaClass.simpleName}",
+                                    )
+                                } catch (e: CancellationException) {
+                                    throw e
+                                } catch (e: Exception) {
+                                    diag.exception("TofuAuth", e)
+                                } finally {
+                                    if (!settled) {
+                                        authClient?.reauthSettled(succeeded = false)
+                                    }
                                 }
-                                authClient?.reauthSettled(InteractiveSso.shouldOpenWebView(result))
-                                diag.record(
-                                    if (result is LoginResult.Success) "I" else "W",
-                                    "TofuAuth",
-                                    "headless re-auth: ${result.javaClass.simpleName}",
-                                )
                             }
                         },
                         onRendererGone = {
@@ -634,20 +890,28 @@ fun WebScreen(
                         onPageDone = { view, url ->
                             firstLoadDone = true
                             diag.record("I", "TofuLoad", "page loaded: ${ServerUrl.parse(url)?.let { it.origin + it.httpUrl.encodedPath } ?: "unknown"}")
+                            // Re-dispatch current native visibility so a page that finished
+                            // loading while backgrounded starts with accurate hidden state.
+                            view.evaluateJavascript(
+                                "(function(){try{document.dispatchEvent(new CustomEvent(" +
+                                    "'tofu:native-visibility',{detail:{hidden:${currentHidden[0]}}}));}catch(e){}})()",
+                                null,
+                            )
                             // An INTERACTIVE_SSO sign-in completes INSIDE the
                             // WebView, so no OkHttp response ever stamps
-                            // cookieHost. Without this the profile stays
-                            // "not signed in" forever and the supervisor's
-                            // Start/Stop can never be used, no matter how many
-                            // times the user signs in. Idempotent + guarded on
-                            // landing back on our own host with a real cookie.
+                            // cookieHost. Cancel any stale in-flight verification
+                            // so rapid SSO redirects always verify the final landing URL.
                             val authClient = view.webViewClient as? ReauthWebViewClient
-                            if (authClient?.needsInteractiveVerification() == true && verificationJob[0]?.isActive != true) {
+                            if (authClient?.needsInteractiveVerification() == true) {
+                                verificationJob[0]?.cancel()
                                 verificationJob[0] = scope.launch {
                                     if (authClient.claimPasswordContinuation(url)) {
                                         val resumed = session.resumePasswordSignIn(profile, url)
                                         if (webRef[0] !== view) return@launch
                                         if (resumed is LoginResult.Success) {
+                                            // Exit interactive auth back to HEADLESS so future
+                                            // 401 reauth and external links work normally.
+                                            authClient.endInteractiveAuth()
                                             view.loadUrl(profile.baseUrl)
                                             return@launch
                                         }
@@ -699,7 +963,7 @@ fun WebScreen(
                         },
                         onSslError = { handler, error ->
                             diag.record("W", "TofuTls", error.toString())
-                            sslErrorState = handler to error.toString()
+                            sslErrorQueue = sslErrorQueue + (handler to error.toString())
                         },
                         onExternalUrl = { uri -> openExternal(ctx, uri) },
                         onMainFrameFailure = { reason ->
@@ -717,10 +981,13 @@ fun WebScreen(
             // per visit. Detach + destroy so the process can be reclaimed.
             onRelease = { webView ->
                 webRef[0] = null
+                releasePendingCallbacks()
+                authPopup = null
                 try {
                     webView.stopLoading()
                     verificationJob[0]?.cancel()
                     reauthJob[0]?.cancel()
+                    downloadJob[0]?.cancel()
                     CookieManager.getInstance().flush()
                     webView.loadUrl("about:blank")
                     (webView.parent as? android.view.ViewGroup)?.removeView(webView)
@@ -785,7 +1052,13 @@ fun WebScreen(
                 reason = reason,
                 onRetry = {
                     loadFailure = null
-                    webRef[0]?.reload()
+                    val wv = webRef[0]
+                    val currentUrl = wv?.url
+                    if (currentUrl.isNullOrBlank() || currentUrl == "about:blank") {
+                        wv?.loadUrl(profile.baseUrl)
+                    } else {
+                        wv?.reload()
+                    }
                 },
                 onCopy = { copyDiagnostics(context, diag, profile, webDiagnostics) },
                 onReport = {
@@ -798,10 +1071,8 @@ fun WebScreen(
         }
 
         // Affordances the WebView shell otherwise lacks (no address bar/menu).
-        // Collapsed to a SINGLE handle by default: two permanent FABs sat on top
-        // of the SPA's own controls, so the shell's debug affordances were
-        // competing with the product's UI. Tap to reveal Reload + Diagnostics.
-        var toolsOpen by remember { mutableStateOf(false) }
+        // Collapsed to a SINGLE handle by default so shell controls never
+        // obscure the SPA's own top-right controls. Tap to reveal actions.
         Column(
             modifier = Modifier
                 .align(Alignment.TopEnd)
@@ -810,9 +1081,6 @@ fun WebScreen(
             horizontalAlignment = Alignment.End,
             verticalArrangement = Arrangement.spacedBy(9.dp),
         ) {
-            androidx.compose.material3.FilledTonalButton(onClick = { copyDiagnostics(context, diag, profile, webDiagnostics) }) {
-                Text(stringResource(R.string.diagnostics_copy))
-            }
             SmallFloatingActionButton(
                 onClick = { toolsOpen = !toolsOpen },
                 containerColor = MaterialTheme.colorScheme.surface,
@@ -867,12 +1135,12 @@ fun WebScreen(
             }
         }
 
-        // TLS failure parked by ReauthWebViewClient: the USER decides, once.
-        sslErrorState?.let { (handler, description) ->
+        // Head of the parked TLS failure queue: the USER decides, once per challenge.
+        sslErrorQueue.firstOrNull()?.let { (handler, description) ->
             AlertDialog(
                 onDismissRequest = {
                     handler.cancel()
-                    sslErrorState = null
+                    sslErrorQueue = sslErrorQueue.drop(1)
                 },
                 title = { Text(stringResource(R.string.web_cert_title)) },
                 text = {
@@ -881,13 +1149,13 @@ fun WebScreen(
                 confirmButton = {
                     TextButton(onClick = {
                         handler.proceed()
-                        sslErrorState = null
+                        sslErrorQueue = sslErrorQueue.drop(1)
                     }) { Text(stringResource(R.string.web_proceed_once)) }
                 },
                 dismissButton = {
                     TextButton(onClick = {
                         handler.cancel()
-                        sslErrorState = null
+                        sslErrorQueue = sslErrorQueue.drop(1)
                     }) { Text(stringResource(R.string.action_cancel)) }
                 },
             )

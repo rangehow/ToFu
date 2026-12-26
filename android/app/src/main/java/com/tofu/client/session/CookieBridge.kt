@@ -64,12 +64,25 @@ object CookieBridge : CookieSink {
             paths += path; paths += "$path/"
             path = path.substringBeforeLast('/', "")
         }
+        val loginPath = ServerUrl.parse(server.loginUrl)?.httpUrl?.encodedPath?.trimEnd('/')
+        if (!loginPath.isNullOrEmpty()) {
+            paths += loginPath
+            paths += "$loginPath/"
+        }
+        val rootLogin = "${server.codeServerRootPath}login"
+        paths += rootLogin
+        paths += "$rootLogin/"
         val urls = paths.map { server.httpUrl.newBuilder().encodedPath(it).query(null).fragment(null).build().toString() }
         val names = urls.flatMap { cm.getCookie(it).orEmpty().split(';') }
             .mapNotNull { it.substringBefore('=', "").trim().ifEmpty { null } }.toSet()
+        val isHttps = server.httpUrl.scheme == "https"
         for (name in names) for (cookiePath in paths) {
             cm.setCookie(origin, "$name=; Max-Age=0; Path=$cookiePath")
             cm.setCookie(origin, "$name=; Max-Age=0; Path=$cookiePath; Domain=${server.host}")
+            if (isHttps) {
+                cm.setCookie(origin, "$name=; Max-Age=0; Path=$cookiePath; Secure")
+                cm.setCookie(origin, "$name=; Max-Age=0; Path=$cookiePath; Domain=${server.host}; Secure")
+            }
         }
         cm.flush()
         WebStorage.getInstance().deleteOrigin(origin)

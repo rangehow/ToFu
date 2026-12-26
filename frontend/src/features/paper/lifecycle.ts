@@ -1,4 +1,4 @@
-import { ensureTemplateMounted } from '../../application-shell/template-mount';
+import { ensurePaperWorkspaceMounted } from './workspace-mount';
 import { destroyPodcastRuntime } from './podcast-runtime';
 import { destroyVideoRuntime } from './video-runtime';
 import { featureRegistry } from '../../feature-registry';
@@ -191,7 +191,7 @@ function onWheel(event: WheelEvent): void {
 
 function installReadyBindings(generation: number): void {
   if (generation !== installGeneration) return;
-  ensureTemplateMounted('paperModeContainer');
+  ensurePaperWorkspaceMounted();
   const state = globals();
   state._loadPaperLibrary?.();
   for (const id of ['paperPdfViewer', 'paperModeContainer', 'paperSidebarOverlay']) {

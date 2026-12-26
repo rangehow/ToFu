@@ -183,6 +183,7 @@ export function readRepositoryActionReferences(repositoryRoot) {
     fs.readFileSync(path.join(repositoryRoot, 'index.html'), 'utf8'),
     ...htmlSourcesIn(path.join(repositoryRoot, 'static/settings_panels')),
     ...htmlSourcesIn(path.join(repositoryRoot, 'frontend/src/application-shell/fragments')),
+    ...htmlSourcesIn(path.join(repositoryRoot, 'frontend/src/features/paper')),
   ];
   return {
     authoredSourceFiles: [...retainedSourceFiles, ...typedSourceFiles],

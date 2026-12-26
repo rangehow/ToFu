@@ -109,7 +109,10 @@
     // Like the server, inject General before parsing. Its placeholder lives
     // inside the inert Settings template, outside the body comment walker.
     const source = settingsScene
-      ? shellHtml.replace('<!-- SETTINGS_PANEL:general -->', () => generalSettingsHtml) : shellHtml;
+      ? shellHtml
+        .replace('<!-- SETTINGS_PANEL:general -->', () => generalSettingsHtml)
+        .replace('<template data-settings-panel="general"></template>', () => generalSettingsHtml)
+      : shellHtml;
     const parsed = new DOMParser().parseFromString(source, 'text/html');
     parsed.querySelectorAll('script').forEach(s => s.remove());
     document.body.replaceChildren(...parsed.body.childNodes);

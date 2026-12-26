@@ -305,3 +305,22 @@ it('ignores zero-sized ResizeObserver entries without reading layout geometry, r
     expect(frames.length).toBe(1);
   } finally { page.dispose(); }
 });
+
+it('defers secondary HUD edition-tier fetch while cold office reads are loading and fires once settled', async () => {
+  const readEditionTier = vi.fn(async () => 'pro' as const);
+  const root = document.createElement('div');
+  document.body.append(root);
+  const page = mountWorld(root, { ...SHELL, readEditionTier });
+  try {
+    expect(shown(root).busy).toBe('true');
+    expect(readEditionTier).not.toHaveBeenCalled();
+
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(shown(root).busy).toBe('true');
+    expect(readEditionTier).not.toHaveBeenCalled();
+
+    await vi.advanceTimersByTimeAsync(COLD_OFFICE_READ_MS);
+    expect(shown(root).busy).toBe('false');
+    expect(readEditionTier).toHaveBeenCalledTimes(1);
+  } finally { page.dispose(); }
+});

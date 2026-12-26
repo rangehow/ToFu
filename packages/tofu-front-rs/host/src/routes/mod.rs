@@ -59,6 +59,7 @@ pub mod execution;
 pub(crate) mod fernet;
 pub mod folders;
 pub mod gdrive;
+mod gzip_response;
 pub(crate) mod http_client;
 pub mod knowledge;
 mod knowledge_batch_upload;
@@ -97,6 +98,7 @@ pub mod oauth_reachability;
 pub mod orchestrations;
 pub mod orchestrations_ext;
 pub(crate) mod owner_auth;
+mod owner_coordination_cache;
 pub mod pages;
 pub mod paper;
 pub mod paper_builds_ext;
@@ -108,6 +110,7 @@ pub mod projects;
 pub mod proof;
 pub mod providers;
 pub mod providers_ext;
+mod proxy_display;
 pub(crate) mod public_pages;
 pub mod quiescence;
 pub mod remote_access;
@@ -177,6 +180,7 @@ pub(crate) use envelopes::{
     v4_problem_with_headers, v4_service_unavailable, v4_status_problem, v4_storage_problem,
     v4_unauthorized,
 };
+pub(crate) use gzip_response::json_bytes_gzip_response;
 pub(crate) use wire_helpers::{
     attachment_content_disposition, civil_from_unix_secs, guess_mime_type, header_has_token,
     http_idempotency_command_id, is_personal_deployment, is_split_execution, is_strict_int,
@@ -410,6 +414,8 @@ pub struct NativeRoutes {
     wake_broker: Option<Arc<ConversationWakeBroker>>,
     office_reports: router::OfficeReports,
     office_payroll_cache: router::OfficePayrollCache,
+    pub(in crate::routes) owner_coordination_cache:
+        owner_coordination_cache::OwnerCoordinationCache,
     pub(crate) browser_bridge: Option<Arc<dyn tofu_browser::bridge::BridgePort>>,
     motion_subtitle_tasks: Option<Arc<dyn motion::SubtitleTaskPort>>,
     presentation_page_html: Option<Arc<artifacts::PresentationPageHtml>>,
@@ -573,6 +579,7 @@ impl NativeRoutes {
             wake_broker: None,
             office_reports: router::OfficeReports::default(),
             office_payroll_cache: router::OfficePayrollCache::default(),
+            owner_coordination_cache: owner_coordination_cache::OwnerCoordinationCache::default(),
             browser_bridge: None,
             motion_subtitle_tasks: None,
             presentation_page_html: None,
@@ -935,16 +942,6 @@ impl NativeRoutes {
 
     pub(crate) fn has_wake_broker(&self) -> bool {
         self.wake_broker.is_some()
-    }
-
-    /// Project Office report facts from the existing conversation commit watch.
-    pub(crate) fn observe_office_reports(
-        self: &Arc<Self>,
-        sse: &Arc<crate::conversation_sse::ConversationSse>,
-    ) {
-        if self.push_hub.is_some() {
-            self.office_reports.observe(self, sse);
-        }
     }
 
     /// Attach the owner of subtitle submission, replay and abort.
@@ -1601,6 +1598,7 @@ impl NativeRoutes {
         }
         if invalidates_office {
             self.office_reports.invalidate(command_owner);
+            self.owner_coordination_cache.invalidate(command_owner);
         }
         if let Some(wake) = queue_owner.and_then(|owner| self.knowledge_enrichment_wake(owner)) {
             wake.notify_one();

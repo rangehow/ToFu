@@ -6,7 +6,7 @@ import '../styles/application/03-paper-evidence.css';
 import '../styles/application/03-paper-studio.css';
 import '../styles/application/04-paper-reader-themes.css';
 import '../styles/application/05-paper-report-studio.css';
-import { ensureTemplateMounted } from '../application-shell/template-mount';
+import { ensurePaperWorkspaceMounted } from './paper/workspace-mount';
 import { invokeFeatureEntry, type FeatureCallable } from '../runtime-bridge';
 import { getRuntimeService } from '../runtime/app-runtime.js';
 import { attachLazyEndpoints } from '../api/endpoint-registry/attach';
@@ -53,7 +53,7 @@ for (const name of [
 
 // Materialize the inert Paper workspace template after `withI18n(..., 'paper')`
 // has loaded its locale pack and before native panel owners query its DOM.
-ensureTemplateMounted('paperModeContainer');
+ensurePaperWorkspaceMounted();
 
 // The manifest-owned media presenter imports its model UI and task owners
 // statically, so those ports are ready before the remaining Paper domains.

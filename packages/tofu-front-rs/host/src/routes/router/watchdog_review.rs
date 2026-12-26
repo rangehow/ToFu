@@ -15,8 +15,8 @@ use super::delegation_history::*;
 use super::instructions_portfolio::*;
 use super::provision::*;
 
-pub(super) const WATCHDOG_SIGNALS_NAMESPACE: &str = "watchdog.signals.v1";
-pub(super) const WATCHDOG_OPEN_SIGNALS_NAMESPACE: &str = "router.watchdog.open.v1";
+pub(in crate::routes) const WATCHDOG_SIGNALS_NAMESPACE: &str = "watchdog.signals.v1";
+pub(in crate::routes) const WATCHDOG_OPEN_SIGNALS_NAMESPACE: &str = "router.watchdog.open.v1";
 
 pub(super) const WATCHDOG_SYSTEM_KEY: &str = "router-watchdog-review";
 pub(super) const WATCHDOG_TASK_TYPE: &str = "router_watchdog_review";

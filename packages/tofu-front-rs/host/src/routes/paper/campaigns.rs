@@ -14,7 +14,8 @@
 //! behave identically with strict owner/tenant isolation (`AGENTS.md` Principle 1).
 
 use super::project_overview::{
-    asset_url_prefix_for, load_or_analyze_paper_overview_sync, resolve_owned_projects, OwnedProject,
+    asset_url_prefix_for, load_or_analyze_paper_overview_without_git_status_sync,
+    resolve_owned_projects, OwnedProject,
 };
 use super::*;
 use crate::routes::{is_personal_deployment, tenant_id_str};
@@ -255,7 +256,11 @@ async fn scan_owned_paper_inventory(
         };
         crate::spawn_blocking(move || {
             let ov: Arc<PaperProjectOverview> =
-                load_or_analyze_paper_overview_sync(owner_id, tenant_for_task, input);
+                load_or_analyze_paper_overview_without_git_status_sync(
+                    owner_id,
+                    tenant_for_task,
+                    input,
+                );
             let receipts_flags: Vec<bool> = ov
                 .manuscripts
                 .iter()

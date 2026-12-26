@@ -28,8 +28,11 @@ object LocalKernelCookie {
     /** The server's session cookie (`packages/tofu-front-rs/host/src/credential.rs`). */
     const val NAME = "tofu_session"
 
-    /** The only host the credential is ever written for: the kernel's loopback bind. */
+    /** The only host the local kernel's credential is ever written for: its loopback bind. */
     const val HOST = LaunchProtocol.LOOPBACK
+
+    /** The loopback bind reserved exclusively for SSH kernel forwards. */
+    const val SSH_HOST = "127.0.0.2"
 
     /** Host-only (no Domain), path `/`, HttpOnly; [CookieHeaders] adds SameSite=Lax and the expiry. */
     fun build(secret: String): Cookie =
@@ -55,29 +58,57 @@ object LocalKernelCookie {
         cookies.purgeOrigin("http://$HOST:${url.port}", endpoint.baseUrl)
     }
 
-    /** True when [host] (as [ServerUrl] or the WebView reports it) is 127.0.0.1 in any IPv4 spelling. */
-    fun isReservedHost(host: String): Boolean = ipv4(host.lowercase()) == LOOPBACK_ADDRESS
+    /** Purge cookies and WebStorage for an SSH forward origin (`http://127.0.0.2:<port>`) when its tunnel closes. */
+    fun withdrawSsh(cookies: CookieSink, port: Int) {
+        if (port !in 1..65535) return
+        val origin = "http://$SSH_HOST:$port"
+        cookies.purgeOrigin(origin, "$origin/")
+    }
+
+    /** True when [host] is 127.0.0.1 in any IPv4 spelling. */
+    fun isLocalHost(host: String): Boolean = ipv4(host.lowercase()) == LOOPBACK_ADDRESS
+
+    /** True when [host] is 127.0.0.2 in any IPv4 spelling. */
+    fun isSshHost(host: String): Boolean = ipv4(host.lowercase()) == SSH_FORWARD_ADDRESS
+
+    /**
+     * True when [host] (as [ServerUrl] or the WebView reports it) is either
+     * reserved loopback cookie host (`127.0.0.1` for LOCAL or `127.0.0.2` for
+     * SSH) in any IPv4 spelling.
+     */
+    fun isReservedHost(host: String): Boolean {
+        val addr = ipv4(host.lowercase()) ?: return false
+        return addr == LOOPBACK_ADDRESS || addr == SSH_FORWARD_ADDRESS
+    }
 
     /** [isReservedHost] for a URL; false for anything that is not an absolute http(s) URL. */
     fun isReservedUrl(url: String): Boolean = url.toHttpUrlOrNull()?.let { isReservedHost(it.host) } == true
 
     /**
-     * Whether the WebView showing [front] may send a request to [url]. Only
-     * 127.0.0.1 is restricted: to the front LOCAL kernel's own origin.
+     * Whether the WebView showing [front] may send a request to [url].
+     * Both reserved loopback hosts are strictly isolated:
+     * - `127.0.0.1` is restricted to the front `LOCAL` kernel's exact origin;
+     * - `127.0.0.2` is restricted to the front `SSH` kernel's exact origin.
      */
     fun webViewMayLoad(front: Profile, url: String): Boolean {
         val target = url.toHttpUrlOrNull() ?: return true
-        if (!isReservedHost(target.host)) return true
-        if (front.kind != KernelKind.LOCAL) return false
+        val addr = ipv4(target.host.lowercase()) ?: return true
+        val requiredKind = when (addr) {
+            LOOPBACK_ADDRESS -> KernelKind.LOCAL
+            SSH_FORWARD_ADDRESS -> KernelKind.SSH
+            else -> return true
+        }
+        if (front.kind != requiredKind) return false
         val own = front.baseUrl.toHttpUrlOrNull() ?: return false
         return target.scheme == own.scheme && target.port == own.port
     }
 
-    /** User-facing refusal of a URL kernel on the reserved host. */
+    /** User-facing refusal of a URL kernel on either reserved loopback host. */
     const val RESERVED_HOST_MESSAGE =
-        "$HOST belongs to This phone's own kernel. For another server on this device, use http://localhost:<port>/ instead."
+        "$HOST and $SSH_HOST are reserved for Tofu's local and SSH kernels. For another server on this device, use http://localhost:<port>/ instead."
 
     private const val LOOPBACK_ADDRESS = 0x7F00_0001L
+    private const val SSH_FORWARD_ADDRESS = 0x7F00_0002L
 
     /**
      * The WHATWG URL host parser's IPv4 rules, as the WebView applies them: a

@@ -19,6 +19,12 @@ final class HTTPExchangeDelegate: NSObject, URLSessionDataDelegate, @unchecked S
     }
     private let lock = NSLock()
     private var active: [Int: Exchange] = [:]
+    private let trustStore: SessionTrustStore?
+
+    init(trustStore: SessionTrustStore? = nil) {
+        self.trustStore = trustStore
+        super.init()
+    }
 
     func register(task: URLSessionTask, request: HTTPRequest, continuation: CheckedContinuation<HTTPResponse, Error>) {
         lock.lock(); defer { lock.unlock() }
@@ -30,10 +36,44 @@ final class HTTPExchangeDelegate: NSObject, URLSessionDataDelegate, @unchecked S
         return active[task.taskIdentifier]
     }
 
+    #if canImport(Security) && canImport(CryptoKit)
+    func urlSession(
+        _ session: URLSession,
+        didReceive challenge: URLAuthenticationChallenge,
+        completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
+    ) {
+        guard challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust,
+              let trust = challenge.protectionSpace.serverTrust else {
+            completionHandler(.performDefaultHandling, nil)
+            return
+        }
+        if SessionTrustStore.evaluateServerTrust(trust) {
+            completionHandler(.performDefaultHandling, nil)
+            return
+        }
+        if let trustStore,
+           let fingerprint = SessionTrustStore.leafFingerprintSha256(for: trust),
+           trustStore.isApproved(
+               host: challenge.protectionSpace.host,
+               port: challenge.protectionSpace.port,
+               fingerprintSha256: fingerprint
+           ) {
+            completionHandler(.useCredential, URLCredential(trust: trust))
+            return
+        }
+        completionHandler(.performDefaultHandling, nil)
+    }
+    #endif
+
     func urlSession(_ session: URLSession, task: URLSessionTask,
                     willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
                     completionHandler: @escaping (URLRequest?) -> Void) {
-        completionHandler(exchange(task)?.request.followRedirects == true ? request : nil)
+        guard let state = exchange(task), state.request.followRedirects else {
+            completionHandler(nil)
+            return
+        }
+        state.data.removeAll(keepingCapacity: false)
+        completionHandler(request)
     }
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
@@ -41,6 +81,7 @@ final class HTTPExchangeDelegate: NSObject, URLSessionDataDelegate, @unchecked S
         guard let state = exchange(dataTask), let response = response as? HTTPURLResponse else {
             completionHandler(.cancel); return
         }
+        state.data.removeAll(keepingCapacity: false)
         state.response = response
         if let limit = state.request.maximumResponseBytes, response.expectedContentLength > limit || limit < 0 {
             state.failure = URLError(.dataLengthExceedsMaximum)
@@ -67,10 +108,11 @@ final class HTTPExchangeDelegate: NSObject, URLSessionDataDelegate, @unchecked S
             var headers: [String: [String]] = [:]
             for (name, value) in response.allHeaderFields {
                 guard let name = name as? String else { continue }
-                headers[name.lowercased()] = (value as? [String]) ?? [String(describing: value)]
+                let values = (value as? [String]) ?? [String(describing: value)]
+                headers[name.lowercased(), default: []].append(contentsOf: values)
             }
             state.continuation.resume(returning: HTTPResponse(status: response.statusCode, headers: headers,
-                body: String(data: state.data, encoding: .utf8) ?? "", finalUrl: url))
+                body: String(decoding: state.data, as: UTF8.self), finalUrl: url))
         } else { state.continuation.resume(throwing: URLError(.badServerResponse)) }
     }
 }

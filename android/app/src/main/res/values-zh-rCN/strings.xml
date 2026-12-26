@@ -170,7 +170,9 @@
     <string name="web_back_to_servers">返回服务器列表</string>
     <string name="web_no_app">没有可打开此链接的应用</string>
     <string name="web_downloading">正在下载 %1$s</string>
+    <string name="web_download_saved">已保存 %1$s</string>
     <string name="web_download_failed">下载失败：%1$s</string>
+    <string name="web_download_unsupported">无法保存该下载链接</string>
     <string name="web_session_expired">会话已过期——请在服务器列表中重新登录</string>
     <string name="web_cert_title">证书问题</string>
     <string name="web_cert_body">服务器证书校验失败（%1$s）。仅在你信任该网络时才继续。</string>
@@ -183,4 +185,11 @@
     <string name="diagnostics_copy_failed">复制失败，请改用分享报告。</string>
     <string name="diagnostics_startup_failed">Tofu 启动失败</string>
     <string name="diagnostics_startup_help">请复制诊断日志，发给维护者排查。</string>
+    <string name="ssh_stop_action">停止隧道</string>
+    <string name="vault_unavailable_title">已保存的密码不可用</string>
+    <string name="vault_unavailable_body">Android Keystore 无法打开密码库。本机、SSO 和免认证内核仍可正常使用。你可以重置已保存的密码以恢复，不会影响服务器列表或本机数据。</string>
+    <string name="vault_reset_action">重置已保存的密码</string>
+    <string name="vault_reset_confirm_title">确认重置已保存的密码？</string>
+    <string name="vault_reset_confirm_body">这只会清除已保存的密码以重新创建加密密码库，你的服务器列表、SSH 密钥和本机内核数据都会保留。</string>
+    <string name="vault_reset_confirm_button">重置密码</string>
 </resources>

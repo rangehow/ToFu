@@ -69,9 +69,10 @@ public enum LoginForm {
         for match in entities.matches(in: text, range: NSRange(text.startIndex..., in: text)).reversed() {
             guard let range = Range(match.range, in: decoded) else { continue }
             let entity = String(decoded[range])
-            let number = entity.dropFirst(2).dropLast()
+            let lowered = entity.lowercased()
+            let number = lowered.dropFirst(2).dropLast()
             let code = number.hasPrefix("x") ? UInt32(number.dropFirst(), radix: 16) : UInt32(number)
-            let replacement = named[entity] ?? code.flatMap(UnicodeScalar.init).map(String.init) ?? entity
+            let replacement = named[lowered] ?? code.flatMap(UnicodeScalar.init).map(String.init) ?? entity
             decoded.replaceSubrange(range, with: replacement)
         }
         return decoded

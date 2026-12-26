@@ -21,11 +21,20 @@ class SelfCheckFiles(context: Context) {
     fun reportFile(): File = reportFile
     fun reportText(): String? = reportFile.takeIf { it.isFile }?.readText()
     fun heartbeatText(): String? = heartbeatFile.takeIf { it.isFile }?.readText()?.trim()
-    fun pids(): List<Int> = pidsFile.takeIf { it.isFile }?.readLines().orEmpty().mapNotNull { it.trim().toIntOrNull() }
+    fun pids(): List<Int> = trackedPids().map { it.pid }
+    fun trackedPids(): List<TrackedPid> = pidsFile.takeIf { it.isFile }?.readLines().orEmpty().mapNotNull { line ->
+        val parts = line.trim().split(':')
+        if (parts.size != 2) return@mapNotNull null
+        val pid = parts[0].toIntOrNull() ?: return@mapNotNull null
+        val ticks = parts[1].toLongOrNull() ?: return@mapNotNull null
+        if (pid > 0 && ticks >= 0L) TrackedPid(pid, ticks) else null
+    }
 
     fun writeReport(text: String) = write(reportFile, text)
     fun writeHeartbeat(text: String) = write(heartbeatFile, text)
     fun writePids(pids: List<Int>) = write(pidsFile, pids.joinToString("\n", postfix = if (pids.isEmpty()) "" else "\n"))
+    fun writeTrackedPids(pids: List<TrackedPid>) =
+        write(pidsFile, pids.joinToString("\n", postfix = if (pids.isEmpty()) "" else "\n") { "${it.pid}:${it.startTimeTicks}" })
 
     fun clear() {
         heartbeatFile.delete()
@@ -65,6 +74,8 @@ class AndroidSelfCheckStore(
     override fun writeHeartbeat(wallMs: Long) = files.writeHeartbeat(wallMs.toString())
     override fun writePids(pids: List<Int>) = files.writePids(pids)
     override fun pids(): List<Int> = files.pids()
+    override fun writeTrackedPids(pids: List<TrackedPid>) = files.writeTrackedPids(pids)
+    override fun trackedPids(): List<TrackedPid> = files.trackedPids()
     override fun heartbeat(): Long? = files.heartbeatText()?.toLongOrNull()
     override fun previousReportJson(): String? = files.reportText()
     override fun interruptedRun(): Boolean = files.heartbeatText() != null

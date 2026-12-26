@@ -49,6 +49,9 @@ interface SelfCheckEnvironment {
     fun nextPollMs(): Long = ChildStress.SAMPLE_INTERVAL_MS
 }
 
+/** A persisted `(pid, startTimeTicks)` pair so interrupted-run recovery never SIGKILLs a recycled PID. */
+data class TrackedPid(val pid: Int, val startTimeTicks: Long)
+
 /** Persistence of the run: the report itself, a heartbeat and the pids that must not outlive it. */
 interface SelfCheckStore {
     fun writeReport(report: SelfCheckReport)
@@ -56,6 +59,8 @@ interface SelfCheckStore {
     fun writeHeartbeat(wallMs: Long)
     fun writePids(pids: List<Int>)
     fun pids(): List<Int>
+    fun writeTrackedPids(pids: List<TrackedPid>) { writePids(pids.map { it.pid }) }
+    fun trackedPids(): List<TrackedPid> = emptyList()
     fun heartbeat(): Long?
     fun previousReportJson(): String?
     /** True when a persisted run was left unfinished by the previous process. */
@@ -243,12 +248,14 @@ class SelfCheckRun(
                 cancelled = { cancelled },
                 kernelActive = { env.kernelActive() },
                 onTick = { current ->
+                    env.store.writeHeartbeat(clock.wallMs())
                     publish("stress", "$name phase: ${current.deaths.size} process deaths, ${current.samples} samples", false)
                     if (current.deaths.size != lastDeaths) {
                         lastDeaths = current.deaths.size
                         update(StressSection(status = StepStatus.RUNNING, plan = plan, phases = phases + current))
                     }
                 },
+                onPidsChanged = { tracked -> env.store.writeTrackedPids(tracked) },
             )
             phases += phase
             update(StressSection(status = StepStatus.RUNNING, plan = plan, phases = phases.toList()))

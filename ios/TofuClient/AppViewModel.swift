@@ -28,35 +28,87 @@ final class AppViewModel: ObservableObject {
     @Published private(set) var editing: Profile?
     @Published private var connectionReview = ConnectionReviewState()
     @Published private(set) var formRevision = 0
+    @Published private(set) var storageError: String?
 
     var onboardingDraft: ConnectionDraft? { connectionReview.accepted }
     var pendingConnection: ConnectionDraft? { connectionReview.pending }
 
     private var operationTask: Task<Void, Never>?
     private var operationGeneration = ProfileOperationGeneration()
+    private var reloadRevision: UInt64 = 0
 
-    let store: SQLiteProfileStore
+    private(set) var store: SQLiteProfileStore
     let secrets: KeychainSecretStore
-    let session: SessionManager
-    let controller: SessionController
+    let cookies: WebKitCookieSink
+    let http: URLSessionHTTPClient
+    let trustStore: SessionTrustStore
+    private(set) var session: SessionManager
+    private(set) var controller: SessionController
+    let supervisorClient: SupervisorClient
 
-    init(store: SQLiteProfileStore, secrets: KeychainSecretStore,
-         session: SessionManager, controller: SessionController) {
+    init(
+        store: SQLiteProfileStore,
+        storageError: String?,
+        secrets: KeychainSecretStore,
+        cookies: WebKitCookieSink,
+        http: URLSessionHTTPClient,
+        trustStore: SessionTrustStore,
+        session: SessionManager,
+        controller: SessionController,
+        supervisorClient: SupervisorClient
+    ) {
         self.store = store
+        self.storageError = storageError
         self.secrets = secrets
+        self.cookies = cookies
+        self.http = http
+        self.trustStore = trustStore
         self.session = session
         self.controller = controller
-        store.onDidChange = { [weak self] in
-            Task { @MainActor in await self?.reload() }
-        }
+        self.supervisorClient = supervisorClient
+        attachStoreObserver(store)
     }
 
     deinit { operationTask?.cancel() }
 
+    private func attachStoreObserver(_ target: SQLiteProfileStore) {
+        target.onDidChange = { [weak self] in
+            Task { @MainActor in await self?.reload() }
+        }
+    }
+
+    func retryStorage() async {
+        invalidateOperation()
+        let opened = await Task.detached(priority: .userInitiated) {
+            SQLiteProfileStore.openDefault()
+        }.value
+        self.store.onDidChange = nil
+        self.store = opened.store
+        self.storageError = opened.storageError
+        self.session = SessionManager(
+            store: opened.store,
+            secrets: secrets,
+            cookies: cookies,
+            http: http
+        )
+        self.controller = SessionController(
+            store: opened.store,
+            secrets: secrets,
+            session: self.session
+        )
+        attachStoreObserver(opened.store)
+        await reload()
+    }
+
     func reload() async {
         guard !Task.isCancelled else { return }
-        let rows = await store.getAllOnce()
-        guard !Task.isCancelled else { return }
+        reloadRevision &+= 1
+        let rev = reloadRevision
+        let currentStore = store
+        let rows = await Task.detached(priority: .userInitiated) {
+            currentStore.getAllOnce()
+        }.value
+        guard !Task.isCancelled, reloadRevision == rev else { return }
         profiles = rows
     }
 
@@ -71,10 +123,11 @@ final class AppViewModel: ObservableObject {
     func receiveConnection(_ input: String) {
         // Even a rejected new intent supersedes an old sign-in. Never echo a
         // rejected URL, which may contain the very credentials being refused.
+        // Protect BOTH an open form and a live WebView session behind consent.
         invalidateOperation()
         switch ConnectionOnboarding.parseDetailed(input) {
         case .draft(let draft):
-            guard connectionReview.receive(draft, formIsOpen: screen == .addEdit) else { return }
+            guard connectionReview.receive(draft, formIsOpen: screen != .list) else { return }
             editing = nil
             formRevision &+= 1
             screen = .addEdit
@@ -165,6 +218,12 @@ final class AppViewModel: ObservableObject {
             case .invalidInput(let message):
                 self.status = .error(message: message)
             case .added(let persisted, let login):
+                // Once persisted, switch the open form to Edit mode if first
+                // login didn't open the WebView, preventing duplicate-alias
+                // rejection on subsequent retries.
+                if !InteractiveSso.shouldOpenWebView(login) {
+                    self.editing = persisted
+                }
                 await self.completeLogin(login, expected: persisted, generation: generation)
             }
         }
@@ -188,14 +247,27 @@ final class AppViewModel: ObservableObject {
                 self.profileChanged()
                 return
             }
-            let expected = ProfileForm.toProfile(id: stored.id, alias: alias, baseUrl: url,
-                                                 authType: auth, lastUsedAt: stored.lastUsedAt,
-                                                 projectPath: projectPath)
+            let requested = ProfileForm.toProfile(
+                id: stored.id, alias: alias, baseUrl: url,
+                authType: auth, lastUsedAt: stored.lastUsedAt,
+                projectPath: projectPath
+            )
             let result = await self.controller.editProfile(current: stored, newAlias: alias, newUrl: url,
                                                           newAuthType: auth, newSecret: secret,
                                                           newProjectPath: projectPath)
             guard self.isCurrent(generation) else { return }
-            await self.completeLogin(result.login, expected: expected, generation: generation)
+            // If editProfile rejected before committing the requested row (e.g.
+            // duplicate alias or invalid URL), surface the real error directly
+            // instead of misreporting it as a concurrent profile change.
+            if case .error(let message) = result.login,
+               !ProfileOperationGeneration.sameConfiguration(result.persisted, requested) {
+                _ = await self.reload(for: generation)
+                guard self.isCurrent(generation) else { return }
+                self.status = .error(message: message)
+                return
+            }
+            self.editing = result.persisted
+            await self.completeLogin(result.login, expected: result.persisted, generation: generation)
         }
     }
 
@@ -243,9 +315,16 @@ final class AppViewModel: ObservableObject {
 
     private func reload(for generation: UInt64) async -> Bool {
         guard isCurrent(generation) else { return false }
-        let rows = await store.getAllOnce()
+        reloadRevision &+= 1
+        let rev = reloadRevision
+        let currentStore = store
+        let rows = await Task.detached(priority: .userInitiated) {
+            currentStore.getAllOnce()
+        }.value
         guard isCurrent(generation) else { return false }
-        profiles = rows
+        if reloadRevision == rev {
+            profiles = rows
+        }
         return true
     }
 
@@ -269,6 +348,8 @@ final class AppViewModel: ObservableObject {
         // Keep the current transient browser handoff policy; saved auth is not
         // rewritten, including an explicit NONE choice.
         if InteractiveSso.shouldOpenWebView(result) {
+            editing = nil
+            connectionReview.reset()
             screen = .web(InteractiveSso.profileForWebView(profile, result: result))
             status = .idle
             return
@@ -279,6 +360,8 @@ final class AppViewModel: ObservableObject {
         case .error(let message), .incompatible(let message):
             status = .error(message: message)
         case .success:
+            editing = nil
+            connectionReview.reset()
             screen = .web(InteractiveSso.profileForWebView(profile, result: result))
             status = .idle
         case .needsInteractiveSso:

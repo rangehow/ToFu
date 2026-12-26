@@ -1,6 +1,5 @@
 import SwiftUI
 import TofuClientCore
-import WebKit
 
 /// Add / edit a server. Port of AddEditScreen.kt — the same invariants:
 ///
@@ -94,10 +93,7 @@ struct AddEditProfileView: View {
         }
         .task(id: probeTarget) {
             guard let target = probeTarget, !Task.isCancelled, url == target else { return }
-            let probe = HealthProbe(
-                http: URLSessionHTTPClient(timeoutSeconds: 8),
-                cookies: WebKitCookieSink()
-            )
+            let probe = HealthProbe(http: model.http, cookies: model.cookies)
             let outcome = await probe.probe(target)
             guard !Task.isCancelled, probeTarget == target, url == target else { return }
             verdict = outcome.verdict
@@ -191,7 +187,7 @@ struct AddEditProfileView: View {
                 TextField("Project path on the host", text: editable($projectPath))
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
-                Text("Absolute path the supervisor runs start.sh/stop.sh from, e.g. /home/user/tofu")
+                Text("Absolute path on the host managed by tofu-manager, e.g. /home/user/tofu")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -218,7 +214,9 @@ struct AddEditProfileView: View {
             .disabled(testing || ServerUrl.parse(url) == nil)
 
             if let verdict {
-                let hasSecret = !secret.isEmpty || model.secretStoredFor(editing?.alias ?? alias)
+                let hasSecret = !secret.isEmpty ||
+                    (editing.map { model.secretStoredFor($0.alias) } ?? false) ||
+                    reusableHost != nil
                 Label(TofuProbe.guidance(verdict, authType: auth, hasSecret: hasSecret),
                       systemImage: TofuProbe.isProblem(verdict, authType: auth, hasSecret: hasSecret)
                         ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")

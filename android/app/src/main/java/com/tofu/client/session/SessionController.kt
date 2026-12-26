@@ -300,11 +300,11 @@ class SessionController(
     /** Compare save authority only, never concurrent recency/session/trust metadata. */
     private fun Profile.sameSaveIntent(other: Profile): Boolean = sameConnectionConfiguration(other.copy(id = id))
 
-    /** A legacy URL editor carries a sanitized proposal, not a silently rewritten row. */
+    /** A legacy URL editor carries a sanitized proposal (or empty string if unsanitizable), not a silently rewritten row. */
     private fun Profile.matchesEditingSnapshot(snapshot: Profile): Boolean =
         kind == KernelKind.REMOTE_URL && snapshot.kind == KernelKind.REMOTE_URL &&
             sameConnectionConfiguration(snapshot.copy(baseUrl = baseUrl)) &&
-            (baseUrl == snapshot.baseUrl || ServerUrl.sanitizeForStorage(baseUrl) == snapshot.baseUrl)
+            (baseUrl == snapshot.baseUrl || ServerUrl.sanitizeForStorage(baseUrl).orEmpty() == snapshot.baseUrl)
 
     private fun urlAdmissionError(url: String): String? = ServerUrl.storageError(url)
         ?: LocalKernelCookie.RESERVED_HOST_MESSAGE.takeIf { LocalKernelCookie.isReservedUrl(url) }

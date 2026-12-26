@@ -210,6 +210,11 @@ export function sameBlock(
     return previous.summaryMarkdown === current.summaryMarkdown
       && samePresentationValue(previous.value, current.value);
   }
+  if (previous.kind === 'session-boundary' && current.kind === 'session-boundary') {
+    return previous.turnId === current.turnId
+      && previous.ordinal === current.ordinal
+      && samePresentationValue(previous.value, current.value);
+  }
   if (previous.kind === 'rolled-back' && current.kind === 'rolled-back') {
     return samePresentationValue(previous.value, current.value);
   }

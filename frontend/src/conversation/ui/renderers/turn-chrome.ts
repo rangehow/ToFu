@@ -149,6 +149,12 @@ export function renderTurnHeader(
   ports: ClassicConversationRendererPorts,
 ): void {
   node.className = 'conversation-turn-header message-header';
+  if (turn.kind === 'session_boundary') {
+    node.replaceChildren();
+    node.hidden = true;
+    return;
+  }
+  node.hidden = false;
   const role = node.ownerDocument.createElement('span');
   role.className = 'message-role';
   // A report's origin initiator names the project brain that stamps it; the
@@ -197,6 +203,10 @@ export function renderTurnActions(
 ): void {
   node.className = 'conversation-turn-actions message-actions';
   node.replaceChildren();
+  if (turn.kind === 'session_boundary') {
+    node.hidden = true;
+    return;
+  }
   for (const action of turn.actions ?? []) {
     const button = action.action === 'review'
       ? createButton({ label: '', variant: 'ghost', size: 'sm' }, node.ownerDocument)
@@ -252,6 +262,12 @@ export function renderTurnFooter(
   ports: ClassicConversationRendererPorts,
 ): void {
   node.className = 'conversation-turn-footer message-finish';
+  if (turn.kind === 'session_boundary') {
+    node.replaceChildren();
+    resetManagedHtml(node);
+    node.hidden = true;
+    return;
+  }
   const terminal = ['completed', 'interrupted', 'truncated', 'failed']
     .includes(turn.status);
   if (turn.actor === 'human') {

@@ -66,7 +66,7 @@ pub const VALID_TURN_ACTORS: [&str; 5] =
 
 /// Declared top-level properties of `ConversationSyncV3_TurnProjection` (`contracts/api_v1.yaml`),
 /// sorted lexicographically for `binary_search` and contract-tested against `contracts/api_v1.yaml`.
-pub const VALID_PROJECTION_KEYS: [&str; 99] = [
+pub const VALID_PROJECTION_KEYS: [&str; 100] = [
     "_autopilotRunId",
     "_bgCommandInjects",
     "_boardTaskId",
@@ -151,6 +151,7 @@ pub const VALID_PROJECTION_KEYS: [&str; 99] = [
     "rolledBack",
     "routeSnapshot",
     "segments",
+    "sessionBoundary",
     "thinking",
     "thinkingDepth",
     "timestamp",

@@ -516,6 +516,20 @@ pub(crate) fn reset_main_frame_if_present(
     Ok(())
 }
 
+pub(crate) fn maybe_reset_main_frame_for_settled(
+    session: &Session<'_>,
+    conversation_id: &str,
+    user_id: i64,
+    lane_id: &str,
+    kind: &str,
+    committed_at_ms: i64,
+) -> OpResult<()> {
+    if kind == "session_boundary" && lane_id == "main" {
+        reset_main_frame_if_present(session, conversation_id, user_id, committed_at_ms)?;
+    }
+    Ok(())
+}
+
 /// Purge all unified context-ledger rows belonging to `(user_id, conversation_id)`
 /// when a conversation is deleted, mirroring TofuDB's `CONVERSATION_SCOPED_NAMESPACES`.
 pub(crate) fn delete_conversation_ledger(session: &Session<'_>, conversation_id: &str, user_id: i64) -> OpResult<()> {
@@ -773,5 +787,115 @@ mod tests {
             .opt_int("cnt")
             .unwrap_or(0);
         assert_eq!(remaining, 0);
+    }
+
+    #[test]
+    fn session_boundary_append_settled_resets_ledger_frame_and_emits_requires_snapshot() {
+        let conn = Connection::open_in_memory().unwrap();
+        let session = Session::new(&conn, "test-epoch", None, true);
+        initialize_schema(&session).unwrap();
+
+        // Seed an initial turn and populate Context Ledger frame 0.
+        super::super::append_settled_with_change(
+            &session,
+            &payload(json!({
+                "conversation_id": "conv-sb-sql",
+                "user_id": 11,
+                "command_id": "cmd-u0",
+                "turn_id": "t-u0",
+                "actor": "human",
+                "kind": "input",
+                "lane_id": "main",
+                "status": "completed",
+                "projection": {"content": "old question"},
+                "conversation_defaults": {"allowCreate": true, "title": "Lead"},
+                "created_at": 1_000,
+            })),
+        )
+        .unwrap();
+        turn_ledger_append_group(
+            &session,
+            &payload(json!({
+                "owner_user_id": 11,
+                "conversation_id": "conv-sb-sql",
+                "frame_id": 0,
+                "created_at_ms": 1_100,
+                "b_hist_tokens": 20_000,
+                "spans": [
+                    {"role": "user", "content_text": "old question"},
+                    {"role": "assistant", "content_text": "old answer"}
+                ]
+            })),
+        )
+        .unwrap();
+        let before = turn_ledger_compile_view(
+            &session,
+            &payload(json!({
+                "owner_user_id": 11,
+                "conversation_id": "conv-sb-sql",
+                "frame_id": 0,
+                "system_prompt": "Sys"
+            })),
+        )
+        .unwrap();
+        assert_eq!(before["messages"].as_array().unwrap().len(), 3);
+
+        // Append canonical session_boundary Turn on main.
+        let res = super::super::append_settled_with_change(
+            &session,
+            &payload(json!({
+                "conversation_id": "conv-sb-sql",
+                "user_id": 11,
+                "command_id": "cmd-sb-1",
+                "turn_id": "sb-1",
+                "actor": "assistant",
+                "kind": "session_boundary",
+                "lane_id": "main",
+                "status": "completed",
+                "projection": {
+                    "content": "",
+                    "segments": [],
+                    "sessionBoundary": {
+                        "blockId": "session-boundary",
+                        "epoch": 1,
+                        "mode": "handoff",
+                        "clearedAt": 2_000,
+                        "floorOrdinal": 1,
+                        "archivedTurnCount": 1
+                    }
+                },
+                "created_at": 2_000,
+            })),
+        )
+        .unwrap();
+        assert_eq!(res["value"]["turn"]["kind"], json!("session_boundary"));
+        assert_eq!(res["value"]["turn"]["projection"]["sessionBoundary"]["epoch"], json!(1));
+        assert_eq!(res["events"][0]["event"]["type"], json!("conversation.activity"));
+        assert_eq!(res["events"][0]["event"]["payload"]["requiresSnapshot"], json!(true));
+
+        // 1. Frame 0 ledger spans are atomically reset.
+        let after = turn_ledger_compile_view(
+            &session,
+            &payload(json!({
+                "owner_user_id": 11,
+                "conversation_id": "conv-sb-sql",
+                "frame_id": 0,
+                "system_prompt": "Sys"
+            })),
+        )
+        .unwrap();
+        assert_eq!(after["messages"].as_array().unwrap().len(), 1);
+
+        // 2. Pre-boundary turn remains intact for on-demand history and deliverables.
+        let turn_count = session
+            .fetch_one(
+                "SELECT COUNT(*) AS cnt FROM storage_conversation_turns WHERE conversation_id=?",
+                &crate::params!["conv-sb-sql"],
+            )
+            .unwrap()
+            .unwrap()
+            .opt_int("cnt")
+            .unwrap_or(0);
+        assert_eq!(turn_count, 2);
     }
 }

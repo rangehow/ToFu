@@ -1134,17 +1134,15 @@ pub fn turn_append_settled(session: &Session<'_>, payload: &Payload) -> OpResult
     if !matches!(status.as_str(), "completed" | "failed" | "interrupted" | "truncated" | "superseded") {
         return fail("database_protocol_error", "Invalid settled turn status");
     }
-    let projection = get(payload, "projection");
-    let projection = match projection {
-        _ if !truthy(projection) => Value::Object(Obj::new()),
-        Value::Object(_) => projection.clone(),
+    let projection = match get(payload, "projection") {
+        p if !truthy(p) => Value::Object(Obj::new()),
+        p @ Value::Object(_) => p.clone(),
         _ => return fail("database_protocol_error", "Invalid turn projection"),
     };
     let projection = normalize_projection_document(&projection)?;
-    let settlement = get(payload, "settlement");
-    let settlement = match settlement {
-        _ if !truthy(settlement) => json!({"outcome": status, "cause": "ingested", "resumeOptions": []}),
-        Value::Object(_) => settlement.clone(),
+    let settlement = match get(payload, "settlement") {
+        s if !truthy(s) => json!({"outcome": status, "cause": "ingested", "resumeOptions": []}),
+        s @ Value::Object(_) => s.clone(),
         _ => return fail("database_protocol_error", "Invalid turn settlement"),
     };
     let lane_id = text_or(get(payload, "lane_id"), "main");
@@ -1168,17 +1166,18 @@ pub fn turn_append_settled(session: &Session<'_>, payload: &Payload) -> OpResult
     {
         return fail("database_conflict", "Turn already exists");
     }
+    let kind = text_or(get(payload, "kind"), "ingested");
     session.execute(
         "INSERT INTO storage_conversation_turns (turn_id,conversation_id,user_id,lane_id,parent_turn_id,ordinal,actor,kind,run_id,status,current_attempt_id,projection_json,projection_revision,settlement_json,created_at,updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)",
         &params![
             turn_id.clone(),
             conv_id.clone(),
             user_id,
-            lane_id,
+            lane_id.clone(),
             parent,
             ordinal,
             actor,
-            text_or(get(payload, "kind"), "ingested"),
+            kind.clone(),
             text(get(payload, "run_id")),
             status.clone(),
             attempt_id.clone(),
@@ -1188,6 +1187,7 @@ pub fn turn_append_settled(session: &Session<'_>, payload: &Payload) -> OpResult
             now
         ],
     )?;
+    super::ledger::maybe_reset_main_frame_for_settled(session, &conv_id, user_id, &lane_id, &kind, now)?;
     let mut attempt_value = Value::Null;
     if let Some(attempt_id) = &attempt_id {
         let error = get(payload, "error");

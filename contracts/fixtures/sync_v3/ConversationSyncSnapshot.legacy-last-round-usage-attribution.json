@@ -74,6 +74,13 @@
     "threadId": "s"
   },
   "serverBootId": "s",
+  "sessionBoundary": {
+    "archivedTurnCount": 1,
+    "boundaryTurnId": "s",
+    "epoch": 1,
+    "floorOrdinal": 1,
+    "mode": "handoff"
+  },
   "settings": {},
   "sharedToolDocuments": {
     "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa": {}
@@ -980,6 +987,46 @@
             "type": "text"
           }
         ],
+        "sessionBoundary": {
+          "archivedTurnCount": 1,
+          "blockId": "s",
+          "clearedAt": 1,
+          "epoch": 1,
+          "floorOrdinal": 1,
+          "handoff": {
+            "activeWorkers": [
+              {
+                "detail": "s",
+                "id": "s",
+                "status": "s",
+                "title": "s"
+              }
+            ],
+            "deliverablesCount": 1,
+            "openQuestions": [
+              {
+                "detail": "s",
+                "id": "s",
+                "status": "s",
+                "title": "s"
+              }
+            ],
+            "openTasks": [
+              {
+                "detail": "s",
+                "id": "s",
+                "status": "s",
+                "title": "s"
+              }
+            ],
+            "recentIntent": [
+              "s"
+            ],
+            "stateBrief": "s"
+          },
+          "mode": "handoff",
+          "summary": "s"
+        },
         "thinking": "s",
         "thinkingDepth": "s",
         "timestamp": 1.5,

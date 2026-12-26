@@ -1,0 +1,429 @@
+/* Session Boundary divider block & Clear Chat modal (deferred stylesheet).
+ * Consumes design tokens from 00-design-tokens.css exclusively. */
+
+[data-turn-kind="session_boundary"] {
+  grid-template-columns: minmax(0, 1fr);
+  padding-top: var(--space-3);
+  padding-bottom: var(--space-3);
+}
+
+[data-turn-kind="session_boundary"] > [data-conversation-part="turn-avatar"],
+[data-turn-kind="session_boundary"] > [data-conversation-part="turn-context-rail"] {
+  display: none;
+}
+
+.session-boundary-card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  width: 100%;
+  padding: var(--space-2-5) var(--space-3);
+  border-radius: var(--radius);
+  border: 1px solid color-mix(in srgb, var(--accent) 20%, var(--border));
+  background: color-mix(in srgb, var(--bg-secondary) 82%, var(--bg-primary));
+}
+
+.session-boundary-header {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2-5);
+}
+
+.session-boundary-rule {
+  flex: 1 1 auto;
+  height: 1px;
+  background: color-mix(in srgb, var(--border) 75%, transparent);
+}
+
+.session-boundary-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1-5);
+  padding: var(--space-1) var(--space-2-5);
+  border-radius: var(--radius-sm);
+  background: color-mix(in srgb, var(--accent) 12%, var(--bg-primary));
+  color: var(--text-primary);
+  font-size: var(--font-size-sm);
+  font-weight: var(--weight-semibold);
+  line-height: var(--leading-tight);
+}
+
+.session-boundary-icon {
+  display: inline-flex;
+  align-items: center;
+  color: var(--accent);
+}
+
+.session-boundary-icon > svg {
+  width: var(--space-3-5);
+  height: var(--space-3-5);
+}
+
+.session-boundary-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+
+.session-boundary-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-1-5);
+}
+
+.session-boundary-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: var(--space-0-5) var(--space-2);
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--border);
+  background: var(--bg-primary);
+  color: var(--text-secondary);
+  font-size: var(--font-size-xs);
+}
+
+.session-boundary-note {
+  color: var(--text-secondary);
+  font-size: var(--font-size-sm);
+}
+
+.session-boundary-history-btn {
+  padding: var(--space-1) var(--space-2-5);
+  border-radius: var(--radius-xs);
+  border: 1px solid color-mix(in srgb, var(--accent) 32%, var(--border));
+  background: var(--bg-primary);
+  color: var(--accent);
+  font-size: var(--font-size-xs);
+  font-weight: var(--weight-medium);
+  cursor: pointer;
+  transition: background var(--transition), border-color var(--transition);
+}
+
+.session-boundary-history-btn:hover {
+  background: color-mix(in srgb, var(--accent) 10%, var(--bg-primary));
+}
+
+.session-boundary-details {
+  border-top: 1px solid color-mix(in srgb, var(--border) 60%, transparent);
+  padding-top: var(--space-2);
+}
+
+.session-boundary-details-summary {
+  cursor: pointer;
+  color: var(--text-secondary);
+  font-size: var(--font-size-xs);
+  font-weight: var(--weight-medium);
+  user-select: none;
+}
+
+.session-boundary-details-body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  margin-top: var(--space-2);
+}
+
+.session-boundary-section-title {
+  color: var(--text-secondary);
+  font-size: var(--font-size-xs);
+  font-weight: var(--weight-semibold);
+  margin-bottom: var(--space-1);
+}
+
+.session-boundary-list {
+  margin: var(--space-0);
+  padding-left: var(--space-4);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  color: var(--text-primary);
+  font-size: var(--font-size-sm);
+}
+
+.session-boundary-status-pill {
+  display: inline-block;
+  margin-right: var(--space-1-5);
+  padding: var(--space-0) var(--space-1-5);
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--border);
+  background: var(--bg-tertiary);
+  color: var(--text-secondary);
+  font-size: var(--font-size-xs);
+}
+
+.session-boundary-item-detail {
+  color: var(--text-secondary);
+}
+
+.session-boundary-state-brief {
+  margin: var(--space-0);
+  padding: var(--space-2);
+  border-radius: var(--radius-xs);
+  background: var(--bg-primary);
+  border: 1px solid var(--border);
+  color: var(--text-secondary);
+  font-size: var(--font-size-xs);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+/* ── Clear Session confirmation modal ─────────────────────────────────── */
+
+.session-clear-backdrop {
+  position: fixed;
+  inset: var(--space-0);
+  z-index: 1200;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: var(--space-4);
+  background: color-mix(in srgb, var(--bg-primary) 42%, transparent);
+  backdrop-filter: blur(4px);
+}
+
+.session-clear-dialog {
+  width: min(560px, 100%);
+  max-height: 90vh;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+  padding: var(--space-5);
+  border-radius: var(--radius);
+  border: 1px solid var(--border);
+  background: var(--bg-primary);
+  color: var(--text-primary);
+  box-shadow: var(--shadow);
+}
+
+.session-clear-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--space-3);
+}
+
+.session-clear-title {
+  margin: var(--space-0);
+  font-size: var(--font-size-xl);
+  font-weight: var(--weight-semibold);
+  line-height: var(--leading-title);
+}
+
+.session-clear-subtitle {
+  margin: var(--space-1) var(--space-0) var(--space-0);
+  color: var(--text-secondary);
+  font-size: var(--font-size-sm);
+}
+
+.session-clear-close {
+  border: none;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: var(--font-size-2xl);
+  line-height: 1;
+  cursor: pointer;
+  padding: var(--space-1);
+  border-radius: var(--radius-xs);
+}
+
+.session-clear-close:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.session-clear-body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+}
+
+.session-clear-loading {
+  padding: var(--space-4);
+  text-align: center;
+  color: var(--text-secondary);
+  font-size: var(--font-size-sm);
+}
+
+.session-clear-status {
+  padding: var(--space-2-5) var(--space-3);
+  border-radius: var(--radius-sm);
+  font-size: var(--font-size-sm);
+  border: 1px solid var(--border);
+}
+
+.session-clear-status--error {
+  color: var(--error-text);
+  background: var(--error-bg);
+  border-color: var(--error-border);
+}
+
+.session-clear-status--warn {
+  color: var(--warning-text);
+  background: color-mix(in srgb, var(--warning-text) 10%, var(--bg-secondary));
+  border-color: color-mix(in srgb, var(--warning-text) 30%, var(--border));
+}
+
+.session-clear-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--space-3);
+}
+
+@media (max-width: 560px) {
+  .session-clear-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.session-clear-card {
+  padding: var(--space-3);
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--bg-secondary);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.session-clear-card--keep {
+  border-color: color-mix(in srgb, var(--accent) 26%, var(--border));
+}
+
+.session-clear-card-title {
+  font-size: var(--font-size-sm);
+  font-weight: var(--weight-semibold);
+  color: var(--text-primary);
+}
+
+.session-clear-card-list {
+  margin: var(--space-0);
+  padding-left: var(--space-4);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  font-size: var(--font-size-xs);
+  color: var(--text-secondary);
+}
+
+.session-clear-modes {
+  margin: var(--space-0);
+  padding: var(--space-0);
+  border: none;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.session-clear-legend {
+  font-size: var(--font-size-sm);
+  font-weight: var(--weight-semibold);
+  color: var(--text-primary);
+  margin-bottom: var(--space-1-5);
+}
+
+.session-clear-mode-option {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-2-5);
+  padding: var(--space-2-5) var(--space-3);
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--bg-secondary);
+  cursor: pointer;
+  transition: border-color var(--transition), background var(--transition);
+}
+
+.session-clear-mode-option.is-selected {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 8%, var(--bg-secondary));
+}
+
+.session-clear-radio {
+  margin-top: var(--space-0-5);
+}
+
+.session-clear-mode-copy {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-0-5);
+}
+
+.session-clear-mode-head {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1-5);
+}
+
+.session-clear-mode-label {
+  font-size: var(--font-size-md);
+  font-weight: var(--weight-medium);
+  color: var(--text-primary);
+}
+
+.session-clear-mode-badge {
+  padding: var(--space-0) var(--space-1-5);
+  border-radius: var(--radius-xs);
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
+  color: var(--accent);
+  font-size: var(--font-size-xs);
+  font-weight: var(--weight-semibold);
+}
+
+.session-clear-mode-desc {
+  font-size: var(--font-size-xs);
+  color: var(--text-secondary);
+  line-height: var(--leading-title);
+}
+
+.session-clear-queue-opt {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  font-size: var(--font-size-sm);
+  color: var(--text-secondary);
+  cursor: pointer;
+}
+
+.session-clear-footer {
+  display: flex;
+  justify-content: flex-end;
+  gap: var(--space-2);
+}
+
+.session-clear-btn {
+  padding: var(--space-2) var(--space-3-5);
+  border-radius: var(--radius-sm);
+  font-size: var(--font-size-md);
+  font-weight: var(--weight-medium);
+  cursor: pointer;
+  border: 1px solid var(--border);
+  transition: background var(--transition), opacity var(--transition);
+}
+
+.session-clear-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.session-clear-btn--ghost {
+  background: transparent;
+  color: var(--text-secondary);
+}
+
+.session-clear-btn--ghost:hover:not(:disabled) {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.session-clear-btn--primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--bg-primary);
+}
+
+.session-clear-btn--primary:hover:not(:disabled) {
+  opacity: 0.92;
+}

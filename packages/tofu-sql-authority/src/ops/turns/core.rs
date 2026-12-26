@@ -850,28 +850,46 @@ pub fn turn_change_capture(
             let conversation_id = text(&last["conversationId"]);
             let turn_id = text(&last["turnId"]);
             let user_id = conversation_owner_for_turn(session, &conversation_id, &turn_id)?;
-            let mut change = Obj::new();
-            change.insert("turns".into(), Value::Array(turns.clone()));
-            change.insert("attempts".into(), Value::Array(attempts.clone()));
-            change.insert("conversationRevision".into(), revision_of(clean)?);
-            if let Some(item @ Value::Object(_)) = clean.get("queueItem") {
-                change.insert("queueItemUpserts".into(), Value::Array(vec![item.clone()]));
+            let is_session_boundary = operation == "turn.append_settled"
+                && last.get("kind").and_then(Value::as_str) == Some("session_boundary")
+                && last.get("laneId").and_then(Value::as_str) == Some("main");
+            if is_session_boundary {
+                let change = json!({"requiresSnapshot": true, "conversationRevision": revision_of(clean)?});
+                let event = append_conversation_change(
+                    session,
+                    &conversation_id,
+                    user_id,
+                    "conversation.activity",
+                    as_obj(&change),
+                    &turn_id,
+                    "",
+                    None,
+                )?;
+                committed.push(committed_event_notice(event, user_id));
+            } else {
+                let mut change = Obj::new();
+                change.insert("turns".into(), Value::Array(turns.clone()));
+                change.insert("attempts".into(), Value::Array(attempts.clone()));
+                change.insert("conversationRevision".into(), revision_of(clean)?);
+                if let Some(item @ Value::Object(_)) = clean.get("queueItem") {
+                    change.insert("queueItemUpserts".into(), Value::Array(vec![item.clone()]));
+                }
+                if operation == "turn.queue.activate" && truthy(get(clean, "queueId")) {
+                    change.insert("removedQueueIds".into(), json!([python_str(get(clean, "queueId"))]));
+                }
+                let attempt_id = attempts.first().map(|attempt| text(&attempt["attemptId"])).unwrap_or_default();
+                let event = append_conversation_change(
+                    session,
+                    &conversation_id,
+                    user_id,
+                    "turn.upsert",
+                    change,
+                    &turn_id,
+                    &attempt_id,
+                    None,
+                )?;
+                committed.push(committed_event_notice(event, user_id));
             }
-            if operation == "turn.queue.activate" && truthy(get(clean, "queueId")) {
-                change.insert("removedQueueIds".into(), json!([python_str(get(clean, "queueId"))]));
-            }
-            let attempt_id = attempts.first().map(|attempt| text(&attempt["attemptId"])).unwrap_or_default();
-            let event = append_conversation_change(
-                session,
-                &conversation_id,
-                user_id,
-                "turn.upsert",
-                change,
-                &turn_id,
-                &attempt_id,
-                None,
-            )?;
-            committed.push(committed_event_notice(event, user_id));
         }
         "turn.steer.commit" => {
             let conversation_id = python_str(clean.get("conversationId").ok_or_else(key_error)?);

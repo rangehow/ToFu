@@ -126,6 +126,7 @@ function sameStreamingNonTailInputs(prev: TurnRecord, next: TurnRecord): boolean
     && a.origin === b.origin
     && a.proposedPlan === b.proposedPlan
     && a.planExecution === b.planExecution
+    && a.sessionBoundary === b.sessionBoundary
     && a.imageGeneration === b.imageGeneration
     && a.rolledBack === b.rolledBack
     && a.controlOutcome === b.controlOutcome

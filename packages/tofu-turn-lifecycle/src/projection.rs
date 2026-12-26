@@ -1198,6 +1198,12 @@ pub fn select_turn_context_indices(turns: &[Value], turn_id: &str) -> Option<Val
                 indices.push(i);
             }
         }
+        if let Some(boundary_pos) = indices.iter().rposition(|&i| {
+            i != target_idx
+                && turns[i].get("kind").and_then(Value::as_str) == Some("session_boundary")
+        }) {
+            indices = indices.split_off(boundary_pos);
+        }
     }
     Some(json!({
         "indices": indices,

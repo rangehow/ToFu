@@ -4823,6 +4823,27 @@
     },
     {
       "method": "POST",
+      "path": "/api/v4/conversations/<conv_id>/clear-session",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Clear a conversation view into a fresh session epoch without breaking background continuity",
+      "tags": [
+        "conversations"
+      ],
+      "scope": "conversations",
+      "public": false,
+      "requiredScopes": [
+        "conversations"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/conversations/lifecycle_mutations.rs",
+      "handler": "clear_session",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/conversations/lifecycle_mutations.rs"
+      ]
+    },
+    {
+      "method": "POST",
       "path": "/api/v4/conversations/<conv_id>/clone",
       "transport": "http",
       "responseContract": "tofu.api/v4",

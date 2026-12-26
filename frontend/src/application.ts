@@ -833,7 +833,42 @@ const readTurnActionBarContext = (): { convId: string | null; isStreaming: boole
   const hasWorkspace = Boolean(proj?.active || proj?.path || (typeof conv?.projectPath === 'string' && conv.projectPath.trim()));
   return { convId, isStreaming, hasWorkspace };
 };
+const syncClearSessionButton = (): void => {
+  const btn = document.getElementById('clearSessionBtn');
+  if (!btn) return;
+  const getActive = getRuntimeService('getActiveConv') as (() => Record<string, unknown> | null) | undefined;
+  const conv = typeof getActive === 'function' ? getActive() : null;
+  const convId = typeof conv?.id === 'string' && conv.id.trim() ? conv.id : '';
+  const settings = conv?.settings as Record<string, unknown> | undefined;
+  const projectPath = String(conv?.projectPath ?? settings?.projectPath ?? '');
+  const isWatchdog = projectPath.endsWith('/.tofu-watchdog') || projectPath.endsWith('\\.tofu-watchdog');
+  const turnStore = conv?._turnStore as { getState?: () => { turnsById?: Record<string, unknown> } } | undefined;
+  const storeTurnCount = turnStore?.getState
+    ? Object.keys(turnStore.getState()?.turnsById ?? {}).length : 0;
+  const msgCount = typeof conv?.msgCount === 'number' ? conv.msgCount : 0;
+  const arrCount = Array.isArray(conv?.messages) ? conv.messages.length : 0;
+  const visible = Boolean(convId && !isWatchdog && (storeTurnCount > 0 || msgCount > 0 || arrCount > 0));
+  btn.style.display = visible ? '' : 'none';
+};
+
+const loadSessionClearModal = lazySingleton(() => import('./features/session-clear-modal'));
+const openClearSessionModalAction = (): void => {
+  const getActive = getRuntimeService('getActiveConv') as (() => Record<string, unknown> | null) | undefined;
+  const conv = typeof getActive === 'function' ? getActive() : null;
+  const convId = typeof conv?.id === 'string' && conv.id.trim() ? conv.id : '';
+  if (!convId) return;
+  const title = typeof conv?.title === 'string' && conv.title.trim() ? conv.title.trim() : undefined;
+  void loadSessionClearModal()
+    .then((mod) => mod.openClearSessionModal({ conversationId: convId, title }))
+    .catch((error: unknown) => {
+      console.warn('[session-clear] modal load failed:', error);
+    });
+};
+setRuntimeService('openClearSessionModal', openClearSessionModalAction);
+registerAction('openClearSessionModal', openClearSessionModalAction);
+
 const syncTurnActionBarAction = (forceGit = false): void => {
+  syncClearSessionButton();
   const ctx = readTurnActionBarContext();
   if (turnActionBarCtrl) {
     turnActionBarCtrl.refresh({ forceGit });

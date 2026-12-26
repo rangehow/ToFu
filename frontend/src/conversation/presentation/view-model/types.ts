@@ -28,6 +28,7 @@ import {
   type TurnProposedPlan,
   type TurnRecord,
   type TurnRolledBackEntry,
+  type TurnSessionBoundary,
   type TurnStallInjection,
   type TurnStatus,
   type TurnToolResult,
@@ -61,6 +62,7 @@ export type ConversationBlockKind =
   | 'origin'
   | 'context'
   | 'compaction'
+  | 'session-boundary'
   | 'image-generation'
   | 'rolled-back'
   | 'proposed-plan'
@@ -205,6 +207,13 @@ export interface CompactionBlockViewModel extends ConversationBlockBase {
   summaryMarkdown: string;
 }
 
+export interface SessionBoundaryBlockViewModel extends ConversationBlockBase {
+  kind: 'session-boundary';
+  value: TurnSessionBoundary;
+  turnId: string;
+  ordinal: number;
+}
+
 export interface RolledBackBlockViewModel extends ConversationBlockBase {
   kind: 'rolled-back';
   value: TurnRolledBackEntry;
@@ -341,6 +350,7 @@ export type ConversationBlockViewModel =
   | OriginBlockViewModel
   | ContextBlockViewModel
   | CompactionBlockViewModel
+  | SessionBoundaryBlockViewModel
   | ImageGenerationBlockViewModel
   | RolledBackBlockViewModel
   | ProposedPlanBlockViewModel

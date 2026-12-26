@@ -85,7 +85,6 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tofu_storage_client::{Cancellation, StorageBackend, StorageV2Client};
-
 mod adapters;
 mod bootstrap_turn;
 pub(crate) mod coordinator_binding;
@@ -93,6 +92,7 @@ mod execute_job;
 pub(crate) mod resource_context;
 mod restart_forensics;
 mod self_image;
+mod session_boundary;
 mod signals_and_leases;
 mod storage_capabilities;
 

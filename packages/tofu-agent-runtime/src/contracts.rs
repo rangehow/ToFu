@@ -149,24 +149,28 @@ impl RuntimeError {
 
     pub fn retryable(&self) -> bool {
         match self {
-            Self::Unavailable { kind, .. } => !matches!(
-                kind.as_str(),
-                "free_limit_exceeded"
-                    | "go_limit_exceeded"
-                    | "budget_limit_exceeded"
-                    | "quota_exceeded"
-                    | "usage_limit_exceeded"
-                    | "content_filter"
-                    | "invalid_request"
-                    | "model_unavailable"
-                    | "model_limit"
-                    | "permission_rejected"
-                    | "opencode_cli_missing"
-                    | "antigravity_cli_missing"
-                    | "codex_command_missing"
-                    | "claude_command_missing"
-                    | "agent_cli_missing"
-            ),
+            Self::Unavailable { kind, .. } => {
+                !matches!(
+                    kind.as_str(),
+                    "free_limit_exceeded"
+                        | "go_limit_exceeded"
+                        | "budget_limit_exceeded"
+                        | "quota_exceeded"
+                        | "usage_limit_exceeded"
+                        | "content_filter"
+                        | "invalid_request"
+                        | "model_unavailable"
+                        | "model_limit"
+                        | "permission_rejected"
+                        | "opencode_cli_missing"
+                        | "antigravity_cli_missing"
+                        | "codex_command_missing"
+                        | "claude_command_missing"
+                        | "agent_cli_missing"
+                ) && !crate::registry::all_specs()
+                    .iter()
+                    .any(|spec| spec.missing_cli_issue == kind.as_str())
+            }
             _ => false,
         }
     }
@@ -800,5 +804,19 @@ mod tests {
 
         let turn_req: TurnRequest = serde_json::from_value(json!({"text": "hi"})).unwrap();
         assert_eq!(turn_req.approval_policy, "never");
+    }
+
+    #[test]
+    fn all_registry_missing_cli_issues_are_non_retryable() {
+        for spec in crate::registry::all_specs() {
+            let err = RuntimeError::unavailable(spec.missing_cli_issue);
+            assert!(
+                !err.retryable(),
+                "missing CLI issue {} for driver {} must not be retryable",
+                spec.missing_cli_issue,
+                spec.driver
+            );
+        }
+        assert!(RuntimeError::unavailable("upstream_timeout").retryable());
     }
 }

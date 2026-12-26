@@ -40,13 +40,14 @@ pub const MIN_SESSION_ENTROPY_BITS: f64 = 64.0;
 /// `BrowserCapability.COOKIE_MATCH` (packages/tofu-browser/src).
 pub const COOKIE_MATCH_CAPABILITY: &str = "cookie_match";
 
-fn cookie_name_re() -> &'static Regex {
-    static CELL: OnceLock<Regex> = OnceLock::new();
-    CELL.get_or_init(|| Regex::new(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$").expect("static pattern"))
+fn cookie_name_re() -> Option<&'static Regex> {
+    static CELL: OnceLock<Option<Regex>> = OnceLock::new();
+    CELL.get_or_init(|| Regex::new(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$").ok())
+        .as_ref()
 }
 
 fn cookie_name(text: &str) -> bool {
-    cookie_name_re().is_match(text)
+    cookie_name_re().is_some_and(|re| re.is_match(text))
 }
 
 /// RFC 6265 §4.1.1 cookie-octet.
@@ -126,45 +127,24 @@ pub fn usable(value: Option<&Value>) -> bool {
     }
 }
 
-/// `urlparse(url)`'s `(scheme, hostname)`.
+/// Parse `(scheme, hostname)` with `reqwest::Url` (WHATWG URL Standard,
+/// eliminating backslash/userinfo discrepancies with Chromium).
 pub fn url_scheme_host(url: &str) -> (String, Option<String>) {
     let cleaned: String = url
-        .trim_start_matches(|c: char| c <= ' ')
+        .trim()
         .chars()
         .filter(|c| !matches!(c, '\t' | '\r' | '\n'))
         .collect();
-    let mut rest = cleaned.as_str();
-    let mut scheme = String::new();
-    if let Some(index) = rest.find(':') {
-        let head = &rest[..index];
-        let starts_alpha = head.chars().next().is_some_and(|c| c.is_ascii_alphabetic());
-        if index > 0
-            && starts_alpha
-            && head
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
-        {
-            scheme = head.to_ascii_lowercase();
-            rest = &rest[index + 1..];
-        }
-    }
-    let Some(after) = rest.strip_prefix("//") else {
-        return (scheme, None);
+    let Ok(parsed) = reqwest::Url::parse(&cleaned) else {
+        return (String::new(), None);
     };
-    let netloc = after.split(['/', '?', '#']).next().unwrap_or_default();
-    let hostinfo = netloc.rsplit('@').next().unwrap_or_default();
-    let hostname = match hostinfo.split_once('[') {
-        Some((_, bracketed)) => bracketed.split(']').next().unwrap_or_default(),
-        None => hostinfo.split(':').next().unwrap_or_default(),
-    };
-    if hostname.is_empty() {
-        return (scheme, None);
-    }
-    let (host, zone) = match hostname.split_once('%') {
-        Some((host, zone)) => (host.to_lowercase(), format!("%{zone}")),
-        None => (hostname.to_lowercase(), String::new()),
-    };
-    (scheme, Some(host + &zone))
+    let host = parsed.host_str().map(|h| {
+        h.strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(h)
+            .to_ascii_lowercase()
+    });
+    (parsed.scheme().to_ascii_lowercase(), host)
 }
 
 /// `_host`.
@@ -196,8 +176,12 @@ fn iter_items(value: Option<&Value>) -> Vec<Value> {
 pub fn normalized(entry: &Value) -> Option<Value> {
     let url_value = entry.get("url").filter(|v| crate::pyos::truthy(Some(v)));
     let url = py_strip(&url_value.map(crate::pyos::py_str).unwrap_or_default()).to_string();
-    let (scheme, hostname) = url_scheme_host(&url);
-    if !matches!(scheme.as_str(), "http" | "https") || hostname.is_none() {
+    let parsed = reqwest::Url::parse(&url).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https")
+        || parsed.host_str().is_none()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
         return None;
     }
     let kind = entry.get("kind").cloned().unwrap_or(Value::Null);
@@ -410,11 +394,11 @@ pub fn base64_encode(bytes: &[u8]) -> String {
     out
 }
 
-/// `os.urandom(32)`.
+/// OS CSPRNG 32-byte key via `getrandom::fill` (cross-platform; no `/dev/urandom`).
 fn urandom_key() -> std::io::Result<[u8; 32]> {
-    use std::io::Read;
     let mut key = [0u8; 32];
-    std::fs::File::open("/dev/urandom")?.read_exact(&mut key)?;
+    getrandom::fill(&mut key)
+        .map_err(|err| std::io::Error::other(format!("OS CSPRNG failed: {err}")))?;
     Ok(key)
 }
 
@@ -947,11 +931,9 @@ impl Owners<'_> {
                 if learned.iter().any(|(k, _)| *k == env_key) {
                     continue;
                 }
-                let value = &candidates
-                    .iter()
-                    .find(|(k, _)| *k == env_key)
-                    .expect("candidate")
-                    .1;
+                let Some((_, value)) = candidates.iter().find(|(k, _)| *k == env_key) else {
+                    continue;
+                };
                 let mut entry = binding;
                 entry["client_id"] = json!(client_id);
                 entry["fingerprint"] = json!(fingerprint(value));
@@ -991,8 +973,20 @@ impl Owners<'_> {
         row: Value,
         learned: &[(String, Value)],
     ) -> Result<(), CallError> {
+        let deadline =
+            std::time::Instant::now() + std::time::Duration::from_secs(COOKIE_COMMAND_TIMEOUT_S);
+        let mut seen_states = BTreeSet::new();
         let mut current = row;
         loop {
+            let state_digest = fingerprint(&crate::pyjson::dumps(
+                &current,
+                crate::pyjson::COMPACT_SORTED,
+            ));
+            if !seen_states.insert(state_digest) {
+                return Err(CallError::Error(format!(
+                    "MCP credential learning CAS made no progress for {name}"
+                )));
+            }
             let values = self.credential_values(&current).await?;
             let raw = env_of(&current);
             let mut stored = stored_entries(&current);
@@ -1026,7 +1020,15 @@ impl Owners<'_> {
                 .await?
             {
                 (Some(_), true) | (None, _) => return Ok(()),
-                (Some(next), false) => current = next,
+                (Some(next), false) => {
+                    if std::time::Instant::now() >= deadline {
+                        return Err(CallError::Timeout(format!(
+                            "MCP credential learning CAS timed out under contention for {name}"
+                        )));
+                    }
+                    current = next;
+                    tokio::task::yield_now().await;
+                }
             }
         }
     }
@@ -1123,8 +1125,20 @@ impl Owners<'_> {
                 )
             })
             .collect();
+        let deadline =
+            std::time::Instant::now() + std::time::Duration::from_secs(COOKIE_COMMAND_TIMEOUT_S);
+        let mut seen_states = BTreeSet::new();
         let mut current = row;
         let (row, applied) = loop {
+            let state_digest = fingerprint(&crate::pyjson::dumps(
+                &current,
+                crate::pyjson::COMPACT_SORTED,
+            ));
+            if !seen_states.insert(state_digest) {
+                return Err(CallError::Error(format!(
+                    "MCP credential refresh CAS made no progress for {name}"
+                )));
+            }
             let current_env = env_of(&current);
             let current_values = self.credential_values(&current).await?;
             let mut stored = stored_entries(&current);
@@ -1179,7 +1193,15 @@ impl Owners<'_> {
             {
                 (None, _) => return Ok(RefreshOutcome::new(None, "unbound")),
                 (Some(row), true) => break (row, keys.into_iter().cloned().collect::<Vec<_>>()),
-                (Some(next), false) => current = next,
+                (Some(next), false) => {
+                    if std::time::Instant::now() >= deadline {
+                        return Err(CallError::Timeout(format!(
+                            "MCP credential refresh CAS timed out under contention for {name}"
+                        )));
+                    }
+                    current = next;
+                    tokio::task::yield_now().await;
+                }
             }
         };
         if applied.is_empty() {
@@ -1241,12 +1263,75 @@ mod tests {
     }
 
     #[test]
-    fn urls_parse_like_urllib() {
+    fn urls_parse_with_whatwg_reqwest_url_without_backslash_or_userinfo_discrepancy() {
         assert_eq!(
             url_scheme_host("HTTPS://User@WWW.Overleaf.com:443/x"),
             ("https".into(), Some("www.overleaf.com".into()))
         );
         assert_eq!(url_scheme_host("www.overleaf.com").1, None);
         assert_eq!(url_scheme_host("http://[::1]:80/").1, Some("::1".into()));
+        // WHATWG URL treats `\` as path separator on http/https (matching Chrome),
+        // preventing `evil.com\@trusted.com` from masquerading as `trusted.com`.
+        assert_eq!(
+            url_scheme_host("https://evil.com\\@trusted.com/"),
+            ("https".into(), Some("evil.com".into()))
+        );
+        // `normalized()` refuses embedded userinfo credentials in binding URLs.
+        assert!(normalized(&json!({
+            "kind": "cookie",
+            "name": "sid",
+            "url": "https://user:pass@overleaf.example.test/"
+        }))
+        .is_none());
+        let k1 = urandom_key().expect("getrandom key 1");
+        let k2 = urandom_key().expect("getrandom key 2");
+        assert_ne!(k1, [0u8; 32]);
+        assert_ne!(k1, k2);
+    }
+
+    #[tokio::test]
+    async fn cas_loops_stop_immediately_when_binding_makes_no_progress() {
+        use crate::bridge::NoHooks;
+        use async_trait::async_trait;
+
+        struct StuckCasBinding;
+
+        #[async_trait]
+        impl BindingCalls for StuckCasBinding {
+            async fn ask(&self, method: &str, params: Value) -> Result<Value, CallError> {
+                match method {
+                    "mcp.update_row" => Ok(json!({
+                        "row": params["expect"],
+                        "applied": false,
+                    })),
+                    other => Err(CallError::Unavailable(format!("unhandled {other}"))),
+                }
+            }
+        }
+
+        let binding = StuckCasBinding;
+        let hooks = NoHooks;
+        let owners = Owners {
+            binding: &binding,
+            hooks: &hooks,
+            owner: 7,
+        };
+        let row = json!({
+            "env": {"SID": "fresh-session-value-1111"}
+        });
+        let learned = vec![(
+            "SID".into(),
+            json!({
+                "kind": "cookie",
+                "name": "sid",
+                "url": "https://example.test/",
+                "fingerprint": fingerprint("fresh-session-value-1111"),
+            }),
+        )];
+        let err = owners
+            .bind_learned("demo", row, &learned)
+            .await
+            .expect_err("stuck CAS must fail instead of looping forever");
+        assert!(err.message().contains("no progress"));
     }
 }

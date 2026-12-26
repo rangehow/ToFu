@@ -388,12 +388,22 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_hex4(&mut self) -> Result<u16, String> {
-        if self.pos + 4 > self.bytes.len() {
+        let Some(hex_bytes) = self.bytes.get(self.pos..self.pos.saturating_add(4)) else {
             return Err("incomplete \\u escape".into());
+        };
+        if !hex_bytes.iter().all(u8::is_ascii_hexdigit) {
+            return Err(format!("invalid \\u escape at position {}", self.pos));
         }
-        let hex = &self.src[self.pos..self.pos + 4];
-        let val = u16::from_str_radix(hex, 16)
-            .map_err(|_| format!("invalid \\u escape at position {}", self.pos))?;
+        let mut val = 0u16;
+        for &b in hex_bytes {
+            let digit = match b {
+                b'0'..=b'9' => (b - b'0') as u16,
+                b'a'..=b'f' => (b - b'a' + 10) as u16,
+                b'A'..=b'F' => (b - b'A' + 10) as u16,
+                _ => return Err(format!("invalid \\u escape at position {}", self.pos)),
+            };
+            val = (val << 4) | digit;
+        }
         self.pos += 4;
         Ok(val)
     }
@@ -558,5 +568,28 @@ mod tests {
         let mut out = String::new();
         write_python_json_string(&mut out, "hi 😀 中", true);
         assert_eq!(out, r#""hi \ud83d\ude00 \u4e2d""#);
+    }
+
+    #[test]
+    fn rejects_multibyte_utf8_in_unicode_escape_without_panicking() {
+        for raw in [
+            "\"\\u000é\"",
+            "\"\\ué000\"",
+            "\"\\u00😀\"",
+            "\"\\uD83D\\uDE0é\"",
+        ] {
+            let err = parse_exact_json(raw).unwrap_err();
+            assert!(
+                err.contains("invalid \\u escape"),
+                "expected invalid \\u escape error for {raw:?}, got: {err}"
+            );
+        }
+        let short_err = parse_exact_json("\"\\u00\"").unwrap_err();
+        assert!(
+            short_err.contains("incomplete \\u escape"),
+            "expected incomplete \\u escape error, got: {short_err}"
+        );
+        let valid = parse_exact_json(r#""\u0041\u00e9\uD83D\uDE00""#).unwrap();
+        assert_eq!(valid, ExactJson::String("Aé😀".into()));
     }
 }

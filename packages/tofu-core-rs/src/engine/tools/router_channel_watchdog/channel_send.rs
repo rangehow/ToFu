@@ -1,7 +1,7 @@
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 
 use crate::engine::tools::coordination_runtime::{
-    binding_key, now_unix_ms, record_get, record_put, sha256_hex, CoordinationContext,
+    binding_key, now_unix_ms, record_get, record_put, CoordinationContext,
     COORDINATION_BINDING_NAMESPACE,
 };
 use crate::engine::types::ToolRun;
@@ -119,20 +119,35 @@ pub(in crate::engine::tools) fn tool_channel_send(
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
-    let authority = args
-        .get("authority")
-        .and_then(Value::as_str)
-        .unwrap_or("owner");
-    let review: Vec<String> = args
-        .get("review")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(Value::as_str)
-                .map(str::to_owned)
-                .collect()
-        })
-        .unwrap_or_default();
+    let turn_ctx = resolve_channel_turn_context(cc);
+    let authority = turn_ctx.authority;
+    let review = &turn_ctx.review_event_ids;
+
+    if authority == "third_party" {
+        let mut review_args = Map::new();
+        review_args.insert("thread".into(), json!(canonical));
+        if !attachments.is_empty() {
+            review_args.insert("attachments".into(), Value::Array(attachments.clone()));
+        } else if let Some(raw_att) = args.get("attachments") {
+            if !raw_att.is_null() && !raw_att.is_array() {
+                review_args.insert("attachments".into(), raw_att.clone());
+            }
+        }
+        let cmd_chats = list_owner_command_chat_threads(cc);
+        if let Err(err) = tofu_channels_router::channels::runtime::confine_review(
+            "channel_send",
+            &Value::Object(review_args),
+            &turn_ctx.review_threads,
+            &cmd_chats,
+            None,
+        ) {
+            return ToolRun::Finished {
+                output: json!({"ok": false, "error": err.code(), "detail": err.message})
+                    .to_string(),
+                is_error: true,
+            };
+        }
+    }
 
     // Load canonical account `u{owner}/account/{channel}` and thread `u{owner}/thread/{canonical}`.
     let account_key = format!("u{owner}/account/{}", key.channel);
@@ -195,7 +210,7 @@ pub(in crate::engine::tools) fn tool_channel_send(
         &attachments,
         reply_to,
         require_command_chat,
-        &review,
+        review,
         needs_approval,
     ) {
         Ok(plan) => plan,
@@ -255,11 +270,12 @@ pub(in crate::engine::tools) fn tool_channel_send(
         text
     };
 
-    // Deterministic `ob<24 hex>` id so `approval_code(&item_id)` is canonical 6-char hex
-    // and idempotency retries resolve the same canonical key `u{owner}/outbox/{item_id}`.
-    let item_id = format!(
-        "ob{}",
-        &sha256_hex(format!("{owner}:{canonical}:{idempotency_key}").as_bytes())[..24]
+    // Canonical 34-char `ob<32 hex>` id from the single `tofu-channels-router` authority
+    // so idempotency retries and HTTP routes address the exact same `u{owner}/outbox/{item_id}`.
+    let item_id = tofu_channels_router::channels::runtime::outbox_item_id(
+        i64::try_from(owner).unwrap_or(0),
+        &canonical,
+        &idempotency_key,
     );
     let outbox_key = format!("u{owner}/outbox/{item_id}");
 
@@ -328,6 +344,7 @@ pub(in crate::engine::tools) fn tool_channel_send(
     let origin = json!({
         "conversationId": cc.storage.conversation_id,
         "taskId": cc.storage.task_id,
+        "turnId": turn_ctx.owner_turn_id.as_deref().unwrap_or(cc.storage.turn_id),
         "role": cc.role.as_str(),
     });
     let built = match tofu_channels_router::channels::outbox::build_enqueue_record(
@@ -471,6 +488,22 @@ pub(in crate::engine::tools) fn tool_channel_configure_thread(
     if let Err(refused) = channel_role_gate(cc.role, false) {
         return refused;
     }
+    let turn_ctx = resolve_channel_turn_context(cc);
+    if turn_ctx.authority == "third_party" {
+        if let Err(err) = tofu_channels_router::channels::runtime::confine_review(
+            "channel_configure_thread",
+            args,
+            &turn_ctx.review_threads,
+            &[],
+            None,
+        ) {
+            return ToolRun::Finished {
+                output: json!({"ok": false, "error": err.code(), "detail": err.message})
+                    .to_string(),
+                is_error: true,
+            };
+        }
+    }
     let owner = cc.storage.owner_user_id;
     let Some(raw_thread) = channel_thread_arg(args) else {
         return ToolRun::Finished {
@@ -478,39 +511,41 @@ pub(in crate::engine::tools) fn tool_channel_configure_thread(
             is_error: true,
         };
     };
-    let key = match tofu_channels_router::channels::model::ThreadKey::parse(raw_thread) {
-        Ok(k) => k,
+    let has_mode = args.get("mode").is_some();
+    let mode_arg = args.get("mode");
+    let reply_policy_arg = args.get("reply_policy").or_else(|| args.get("replyPolicy"));
+    let auto_rp_fallback = if reply_policy_arg.is_none() {
+        args.get("auto_reply")
+            .and_then(Value::as_bool)
+            .map(|auto| json!(if auto { "auto" } else { "draft" }))
+    } else {
+        None
+    };
+    let effective_rp_arg = reply_policy_arg.or(auto_rp_fallback.as_ref());
+    let has_rp = effective_rp_arg.is_some();
+    let has_note = args.get("note").is_some();
+    let note_arg = args.get("note");
+
+    let (key, clean_note) = match tofu_channels_router::channels::runtime::validate_configure_thread(
+        raw_thread,
+        has_mode,
+        mode_arg,
+        has_rp,
+        effective_rp_arg,
+        has_note,
+        note_arg,
+    ) {
+        Ok(validated) => validated,
         Err(err) => {
             return ToolRun::Finished {
-                output: json!({"error": err.code(), "detail": err.message}).to_string(),
+                output: json!({"ok": false, "error": err.code(), "detail": err.message})
+                    .to_string(),
                 is_error: true,
             };
         }
     };
     let canonical = key.as_str_repr();
     let storage_key = format!("u{owner}/thread/{canonical}");
-
-    if let Some(mode_val) = args.get("mode").and_then(Value::as_str) {
-        if !matches!(mode_val, "off" | "watch" | "mention" | "auto") {
-            return ToolRun::Finished {
-                output: format!(
-                    "Error: invalid mode {mode_val:?}; expected one of off, watch, mention, auto"
-                ),
-                is_error: true,
-            };
-        }
-    }
-    let reply_policy_arg = args.get("reply_policy").or_else(|| args.get("replyPolicy"));
-    if let Some(rp_val) = reply_policy_arg.and_then(Value::as_str) {
-        if !matches!(rp_val, "never" | "notify" | "draft" | "auto") {
-            return ToolRun::Finished {
-                output: format!(
-                    "Error: invalid reply_policy {rp_val:?}; expected one of never, notify, draft, auto"
-                ),
-                is_error: true,
-            };
-        }
-    }
 
     let existing = match record_get(cc.storage.client, owner, CHANNELS_NAMESPACE, &storage_key) {
         Ok(r) => r,
@@ -522,32 +557,13 @@ pub(in crate::engine::tools) fn tool_channel_configure_thread(
         }
     };
     let version = existing.get("version").and_then(Value::as_u64);
-    let mut doc = existing
-        .get("value")
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_else(|| default_channel_thread_doc(&key));
-    doc.insert("key".into(), json!(canonical));
-    doc.insert("kind".into(), json!(key.kind));
-
-    if let Some(mode_v) = args.get("mode") {
-        doc.insert("mode".into(), mode_v.clone());
-    }
-    if let Some(rp_v) = reply_policy_arg {
-        doc.insert("replyPolicy".into(), rp_v.clone());
-    }
-    if let Some(auto_reply) = args.get("auto_reply").and_then(Value::as_bool) {
-        if reply_policy_arg.is_none() {
-            doc.insert(
-                "replyPolicy".into(),
-                json!(if auto_reply { "auto" } else { "draft" }),
-            );
-        }
-    }
-    if let Some(title) = args.get("title").and_then(Value::as_str) {
-        doc.insert("title".into(), json!(title));
-    }
-
+    let current_doc = Value::Object(
+        existing
+            .get("value")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_else(|| default_channel_thread_doc(&key)),
+    );
     let account_opt = record_get(
         cc.storage.client,
         owner,
@@ -556,7 +572,26 @@ pub(in crate::engine::tools) fn tool_channel_configure_thread(
     )
     .ok()
     .and_then(|r| r.get("value").filter(|v| v.is_object()).cloned());
-    let doc_val = Value::Object(doc);
+
+    let mut doc_val = tofu_channels_router::channels::runtime::apply_configure_thread(
+        &key,
+        &current_doc,
+        account_opt.as_ref(),
+        has_mode,
+        mode_arg,
+        has_rp,
+        effective_rp_arg,
+        has_note,
+        clean_note.as_deref(),
+        i64::try_from(now_unix_ms()).unwrap_or(0),
+    );
+    if let Some(doc) = doc_val.as_object_mut() {
+        doc.insert("key".into(), json!(canonical));
+        doc.insert("kind".into(), json!(key.kind));
+        if let Some(title) = args.get("title").and_then(Value::as_str) {
+            doc.insert("title".into(), json!(title));
+        }
+    }
     match record_put(
         cc.storage.client,
         owner,
@@ -602,6 +637,26 @@ pub(in crate::engine::tools) fn tool_channel_subscription(
     }
     if let Err(refused) = channel_role_gate(cc.role, false) {
         return refused;
+    }
+    let turn_ctx = resolve_channel_turn_context(cc);
+    if turn_ctx.authority == "third_party" {
+        if let Err(err) = tofu_channels_router::channels::runtime::confine_review(
+            if subscribe {
+                "channel_subscribe"
+            } else {
+                "channel_unsubscribe"
+            },
+            args,
+            &turn_ctx.review_threads,
+            &[],
+            None,
+        ) {
+            return ToolRun::Finished {
+                output: json!({"ok": false, "error": err.code(), "detail": err.message})
+                    .to_string(),
+                is_error: true,
+            };
+        }
     }
     let owner = cc.storage.owner_user_id;
     let Some(raw_thread) = channel_thread_arg(args) else {

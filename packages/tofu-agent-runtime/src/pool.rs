@@ -180,12 +180,38 @@ impl<R: PooledRuntime> RuntimeSessionPool<R> {
 
     /// Record the native `RuntimeSession` opened for an attached conversation so
     /// a later `detach` can issue `thread/unsubscribe` cleanly.
+    ///
+    /// Only updates an already-attached entry so a racing or stale call after
+    /// `detach` can never re-insert a detached conversation and leak the daemon.
     pub fn bind_session(&self, key: &PoolKey, conversation_id: &str, session: RuntimeSession) {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(slot) = guard.slots.get_mut(key) {
-            slot.attached
-                .insert(conversation_id.to_string(), Some(session));
+            if let Some(entry) = slot.attached.get_mut(conversation_id) {
+                *entry = Some(session);
+            }
         }
+    }
+
+    /// Record the native `RuntimeSession` only when the live slot still matches
+    /// `expected_generation` and `conversation_id` remains attached. Returns
+    /// `true` when the binding was applied and `false` if stale or detached.
+    pub fn bind_session_for_generation(
+        &self,
+        key: &PoolKey,
+        expected_generation: u64,
+        conversation_id: &str,
+        session: RuntimeSession,
+    ) -> bool {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(slot) = guard.slots.get_mut(key) {
+            if slot.generation == expected_generation {
+                if let Some(entry) = slot.attached.get_mut(conversation_id) {
+                    *entry = Some(session);
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     /// Detach one conversation from a pooled daemon. Invokes `detach_session`
@@ -547,5 +573,69 @@ mod tests {
         assert!(loser_attachment.reused_process);
         assert_eq!(loser_attachment.generation, winner.generation);
         assert_eq!(shutdowns.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn bind_session_ignores_detached_conversation_and_stale_generation() {
+        let pool = RuntimeSessionPool::<FakeDaemon>::new();
+        let detached = Arc::new(Mutex::new(Vec::new()));
+        let shutdowns = Arc::new(AtomicUsize::new(0));
+        let make = || {
+            Ok(FakeDaemon {
+                alive: Arc::new(AtomicBool::new(true)),
+                detached: Arc::clone(&detached),
+                shutdowns: Arc::clone(&shutdowns),
+            })
+        };
+        let make_session = |conv: &str, ext: &str| RuntimeSession {
+            runtime_instance_id: "codex-a".to_string(),
+            external_session_id: ext.to_string(),
+            conversation_id: conv.to_string(),
+            environment_id: "local".to_string(),
+            workspace_id: "/repo".to_string(),
+            generation: 1,
+            metadata: BTreeMap::new(),
+        };
+
+        let key = PoolKey::new("owner-1", "codex-a", "local").unwrap();
+        let att1 = pool.attach(key.clone(), "conv-1", make).unwrap();
+        let _att2 = pool.attach(key.clone(), "conv-2", make).unwrap();
+
+        // Detach conv-1 while conv-2 keeps the daemon alive.
+        assert!(!pool.detach(&key, "conv-1"));
+
+        // Late bind_session / bind_session_for_generation for detached conv-1 must NOT re-attach it.
+        pool.bind_session(&key, "conv-1", make_session("conv-1", "thr-stale"));
+        assert!(!pool.bind_session_for_generation(
+            &key,
+            att1.generation,
+            "conv-1",
+            make_session("conv-1", "thr-stale"),
+        ));
+        assert!(!pool.attached_conversations(&key).contains("conv-1"));
+
+        // Detaching conv-2 must shut down the daemon cleanly (zero leaked daemon).
+        assert!(pool.detach(&key, "conv-2"));
+        assert_eq!(shutdowns.load(Ordering::SeqCst), 1);
+        assert_eq!(pool.live_daemon_count(), 0);
+
+        // New generation attaches conv-1; stale generation bind must be rejected.
+        let att3 = pool.attach(key.clone(), "conv-1", make).unwrap();
+        assert!(att3.generation > att1.generation);
+        assert!(pool.bind_session_for_generation(
+            &key,
+            att3.generation,
+            "conv-1",
+            make_session("conv-1", "thr-gen2"),
+        ));
+        assert!(!pool.bind_session_for_generation(
+            &key,
+            att1.generation,
+            "conv-1",
+            make_session("conv-1", "thr-gen1-stale"),
+        ));
+        assert!(pool.detach(&key, "conv-1"));
+        assert_eq!(*detached.lock().unwrap(), vec!["thr-gen2".to_string()]);
+        assert_eq!(shutdowns.load(Ordering::SeqCst), 2);
     }
 }

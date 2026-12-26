@@ -253,18 +253,255 @@ impl McpCatalogDelta {
 /// Callback invoked when an MCP server issues `elicitation/create`.
 pub type ElicitationHandler = Arc<dyn Fn(Value) -> Value + Send + Sync>;
 
+#[derive(Default)]
+struct ElicitationRegistry {
+    /// Handlers keyed by explicit correlation scope (`turn_id`, `scope_key`,
+    /// `guidance_id`, or `"request:<id>"`).
+    by_scope: HashMap<String, (u64, ElicitationHandler)>,
+    /// Active turn handlers keyed by monotonic handler ID alongside the binding
+    /// thread's ID so concurrent turns never overwrite or hijack one another.
+    by_handler_id: HashMap<u64, (thread::ThreadId, ElicitationHandler)>,
+    /// Active in-flight `call_tool` RPC request ID -> initiating handler ID.
+    active_requests: HashMap<u64, u64>,
+    /// Active in-flight `call_tool` server name -> `(request_id, handler_id)`.
+    active_by_server: HashMap<String, Vec<(u64, u64)>>,
+}
+
+impl ElicitationRegistry {
+    fn handler_for_current_thread(&self) -> Option<u64> {
+        let tid = thread::current().id();
+        if let Some(id) = self
+            .by_handler_id
+            .iter()
+            .filter(|(_, (bound_tid, _))| *bound_tid == tid)
+            .map(|(id, _)| *id)
+            .max()
+        {
+            return Some(id);
+        }
+        if self.by_handler_id.len() == 1 {
+            return self.by_handler_id.keys().next().copied();
+        }
+        None
+    }
+
+    fn resolve(&self, params: &Value) -> Option<ElicitationHandler> {
+        for key in [
+            "scopeKey",
+            "turnId",
+            "turn_id",
+            "elicitationScope",
+            "guidanceId",
+            "elicitationId",
+        ] {
+            if let Some(scope) = params
+                .get(key)
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                if let Some((_, handler)) = self.by_scope.get(scope) {
+                    return Some(Arc::clone(handler));
+                }
+            }
+        }
+
+        let req_id_opt = params
+            .get("requestId")
+            .or_else(|| params.get("request_id"))
+            .and_then(|v| {
+                v.as_u64()
+                    .or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok()))
+            });
+        if let Some(req_id) = req_id_opt {
+            if let Some((_, handler)) = self.by_scope.get(&format!("request:{req_id}")) {
+                return Some(Arc::clone(handler));
+            }
+            if let Some(handler_id) = self.active_requests.get(&req_id) {
+                if let Some((_, handler)) = self.by_handler_id.get(handler_id) {
+                    return Some(Arc::clone(handler));
+                }
+            }
+            // Explicit requestId did not match any active handler: fail closed
+            // instead of hijacking another concurrent turn.
+            return None;
+        }
+
+        if let Some(server) = params
+            .get("server")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            if let Some(entries) = self.active_by_server.get(server) {
+                let mut distinct = entries.iter().map(|(_, hid)| *hid);
+                if let Some(first) = distinct.next() {
+                    if distinct.all(|other| other == first) {
+                        if let Some((_, handler)) = self.by_handler_id.get(&first) {
+                            return Some(Arc::clone(handler));
+                        }
+                    } else {
+                        // Multiple concurrent turns are calling the same server
+                        // without a disambiguating requestId/scopeKey: fail closed.
+                        return None;
+                    }
+                }
+            }
+        }
+
+        if self.by_handler_id.len() == 1 && self.by_scope.is_empty() {
+            return self
+                .by_handler_id
+                .values()
+                .next()
+                .map(|(_, h)| Arc::clone(h));
+        }
+        None
+    }
+}
+
 /// RAII guard that unbinds an MCP elicitation handler when a Turn finishes.
 pub struct ElicitationHandlerGuard {
-    slot: Arc<Mutex<Option<(u64, ElicitationHandler)>>>,
+    registry: Arc<Mutex<ElicitationRegistry>>,
     id: u64,
+    scope_key: Option<String>,
 }
 
 impl Drop for ElicitationHandlerGuard {
     fn drop(&mut self) {
-        let mut guard = self.slot.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.as_ref().is_some_and(|(id, _)| *id == self.id) {
-            *guard = None;
+        let mut reg = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+        reg.by_handler_id.remove(&self.id);
+        if let Some(ref key) = self.scope_key {
+            if reg.by_scope.get(key).is_some_and(|(id, _)| *id == self.id) {
+                reg.by_scope.remove(key);
+            }
         }
+        reg.active_requests.retain(|_, hid| *hid != self.id);
+        for entries in reg.active_by_server.values_mut() {
+            entries.retain(|(_, hid)| *hid != self.id);
+        }
+        reg.active_by_server
+            .retain(|_, entries| !entries.is_empty());
+    }
+}
+
+struct ActiveRequestElicitationGuard {
+    registry: Arc<Mutex<ElicitationRegistry>>,
+    request_id: u64,
+    server: Option<String>,
+}
+
+impl Drop for ActiveRequestElicitationGuard {
+    fn drop(&mut self) {
+        let mut reg = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+        reg.active_requests.remove(&self.request_id);
+        if let Some(ref server) = self.server {
+            if let Some(entries) = reg.active_by_server.get_mut(server) {
+                entries.retain(|(rid, _)| *rid != self.request_id);
+                if entries.is_empty() {
+                    reg.active_by_server.remove(server);
+                }
+            }
+        }
+    }
+}
+
+fn parse_mcp_server_from_tool_name(name: &str) -> Option<String> {
+    let rest = name.strip_prefix("mcp__")?;
+    let (server, tool) = rest.split_once("__")?;
+    if server.is_empty() || tool.is_empty() {
+        return None;
+    }
+    Some(server.to_owned())
+}
+
+fn terminate_unreaped_child(child: &mut Child, context: &str) {
+    #[cfg(unix)]
+    {
+        let pid = child.id();
+        if pid > 0 && pid <= libc::pid_t::MAX as u32 {
+            let pgid = pid as libc::pid_t;
+            // SAFETY: `child` has not been reaped yet so its PID/PGID is still
+            // pinned in the kernel process table; check `getpgid` before
+            // signaling the negative PGID so we only kill its own session/group.
+            unsafe {
+                if libc::getpgid(pgid) == pgid {
+                    libc::kill(-pgid, libc::SIGKILL);
+                }
+            }
+        }
+    }
+    let _ = child.kill();
+    let _ = wait_child_for_reap_grace(child, context);
+}
+
+fn shutdown_live_process(proc: Arc<LiveProcess>) {
+    proc.closed.store(true, Ordering::SeqCst);
+    close_cancel_queue(&proc.cancel_queue);
+    let grace = Duration::from_millis(REAP_GRACE_MS);
+    let poll = Duration::from_millis(COMMAND_POLL_MS);
+    let stdin_deadline = Instant::now() + grace;
+    // Drop stdin -> EOF signals tofu-mcp-host to disconnect and exit cleanly.
+    // Avoid hanging forever if a writer is blocked on a full stdin pipe.
+    let stdin_closed = loop {
+        match proc.stdin.try_lock() {
+            Ok(mut guard) => {
+                guard.take();
+                break true;
+            }
+            Err(TryLockError::Poisoned(poisoned)) => {
+                poisoned.into_inner().take();
+                break true;
+            }
+            Err(TryLockError::WouldBlock) => {
+                let remaining = stdin_deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    eprintln!(
+                        "tofu-core-rs mcp: stdin mutex remained busy for {}ms during close; killing host child",
+                        grace.as_millis()
+                    );
+                    break false;
+                }
+                thread::sleep(remaining.min(poll));
+            }
+        }
+    };
+    if !stdin_closed {
+        if let Some(mut child) = proc.child.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            terminate_unreaped_child(&mut child, "mcp_close");
+        }
+        let join_deadline = Instant::now() + grace;
+        if let Some(reader) = proc.reader.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let _ = reader.join_until(join_deadline, "mcp_close", "reader");
+        }
+        if let Some(writer) = proc
+            .cancel_writer
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            let _ = writer.join_until(join_deadline, "mcp_close", "cancel_writer");
+        }
+        return;
+    }
+    if let Some(mut child) = proc.child.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        let exited = wait_child_for_reap_grace(&mut child, "mcp_close_eof")
+            .ok()
+            .flatten()
+            .is_some();
+        if !exited {
+            terminate_unreaped_child(&mut child, "mcp_close_kill");
+        }
+    }
+    let join_deadline = Instant::now() + grace;
+    if let Some(reader) = proc.reader.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        let _ = reader.join_until(join_deadline, "mcp_close", "reader");
+    }
+    if let Some(writer) = proc
+        .cancel_writer
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+    {
+        let _ = writer.join_until(join_deadline, "mcp_close", "cancel_writer");
     }
 }
 
@@ -295,8 +532,8 @@ pub struct McpHostClient {
     /// Monotonic per-(owner, server) catalog generations, live tool definitions,
     /// and forwarded progress/resource/prompt notifications.
     live_catalog: Arc<Mutex<LiveCatalogState>>,
-    /// Active interactive elicitation handler (absent when unattended/headless).
-    elicitation_handler: Arc<Mutex<Option<(u64, ElicitationHandler)>>>,
+    /// Active interactive elicitation handlers correlated by scope / request / turn.
+    elicitation_registry: Arc<Mutex<ElicitationRegistry>>,
     progress_listener: Arc<Mutex<Option<ProgressListener>>>,
     notification_listener: Arc<Mutex<Option<NotificationListener>>>,
 }
@@ -342,7 +579,7 @@ impl McpHostClient {
             process: Mutex::new(None),
             read_only_tools: Arc::new(Mutex::new(HashMap::new())),
             live_catalog: Arc::new(Mutex::new(LiveCatalogState::default())),
-            elicitation_handler: Arc::new(Mutex::new(None)),
+            elicitation_registry: Arc::new(Mutex::new(ElicitationRegistry::default())),
             progress_listener: Arc::new(Mutex::new(None)),
             notification_listener: Arc::new(Mutex::new(None)),
         })
@@ -409,18 +646,52 @@ impl McpHostClient {
     }
 
     /// Bind an interactive elicitation handler for the lifetime of the returned
-    /// guard. When no handler is bound (unattended/headless), `elicitation.create`
-    /// callbacks immediately return `{"action": "decline"}` without hanging.
+    /// guard. Concurrent turns keep independent entries correlated by request/server
+    /// instead of overwriting one global slot; when no unambiguous handler matches
+    /// (unattended/headless or ambiguous concurrent calls), `elicitation.create`
+    /// immediately returns `{"action": "decline"}` without hanging.
     pub fn bind_elicitation_handler(&self, handler: ElicitationHandler) -> ElicitationHandlerGuard {
         let id = self.next_handler_id.fetch_add(1, Ordering::Relaxed);
-        *self
-            .elicitation_handler
+        self.elicitation_registry
             .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some((id, handler));
+            .unwrap_or_else(|e| e.into_inner())
+            .by_handler_id
+            .insert(id, (thread::current().id(), handler));
         ElicitationHandlerGuard {
-            slot: Arc::clone(&self.elicitation_handler),
+            registry: Arc::clone(&self.elicitation_registry),
             id,
+            scope_key: None,
         }
+    }
+
+    /// Bind an elicitation handler correlated to an explicit scope key
+    /// (such as a `turn_id`, `conversation_id`, or `guidanceId`).
+    pub fn bind_elicitation_handler_for_scope(
+        &self,
+        scope_key: impl Into<String>,
+        handler: ElicitationHandler,
+    ) -> ElicitationHandlerGuard {
+        let id = self.next_handler_id.fetch_add(1, Ordering::Relaxed);
+        let key = scope_key.into();
+        self.elicitation_registry
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .by_scope
+            .insert(key.clone(), (id, handler));
+        ElicitationHandlerGuard {
+            registry: Arc::clone(&self.elicitation_registry),
+            id,
+            scope_key: Some(key),
+        }
+    }
+
+    /// Bind an elicitation handler correlated to a specific numeric RPC request ID.
+    pub fn bind_elicitation_handler_for_request(
+        &self,
+        request_id: u64,
+        handler: ElicitationHandler,
+    ) -> ElicitationHandlerGuard {
+        self.bind_elicitation_handler_for_scope(format!("request:{request_id}"), handler)
     }
 
     pub fn set_progress_listener(&self, listener: Option<ProgressListener>) {
@@ -577,12 +848,30 @@ impl McpHostClient {
     }
 
     fn ensure_started(&self) -> Result<Arc<LiveProcess>, McpCallError> {
-        let mut slot = self.process.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(existing) = slot.as_ref() {
-            if !existing.closed.load(Ordering::SeqCst) {
-                return Ok(Arc::clone(existing));
+        loop {
+            let replaced = {
+                let mut slot = self.process.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(existing) = slot.as_ref() {
+                    if !existing.closed.load(Ordering::SeqCst) {
+                        return Ok(Arc::clone(existing));
+                    }
+                }
+                match slot.take() {
+                    Some(old) => Some(old),
+                    None => {
+                        let proc = self.spawn_process_locked()?;
+                        *slot = Some(Arc::clone(&proc));
+                        return Ok(proc);
+                    }
+                }
+            };
+            if let Some(old) = replaced {
+                shutdown_live_process(old);
             }
         }
+    }
+
+    fn spawn_process_locked(&self) -> Result<Arc<LiveProcess>, McpCallError> {
         if !is_executable_file(&self.binary) {
             return Err(McpCallError::new(
                 "unavailable",
@@ -642,7 +931,7 @@ impl McpHostClient {
         let reader_closed = Arc::clone(&closed);
         let reader_live = Arc::clone(&self.live_catalog);
         let reader_read_only = Arc::clone(&self.read_only_tools);
-        let reader_elicitation = Arc::clone(&self.elicitation_handler);
+        let reader_elicitation = Arc::clone(&self.elicitation_registry);
         let reader_progress = Arc::clone(&self.progress_listener);
         let reader_notifications = Arc::clone(&self.notification_listener);
         let default_owner = self.native_network.as_ref().map(|launch| launch.owner);
@@ -659,13 +948,12 @@ impl McpHostClient {
                 if let Some(call_id) = msg.get("call").cloned() {
                     let method = msg["method"].as_str().unwrap_or_default();
                     if method == "elicitation.create" {
+                        let params = msg.get("params").cloned().unwrap_or_else(|| json!({}));
                         let handler = reader_elicitation
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
-                            .as_ref()
-                            .map(|(_, h)| Arc::clone(h));
+                            .resolve(&params);
                         if let Some(handler) = handler {
-                            let params = msg.get("params").cloned().unwrap_or_else(|| json!({}));
                             let reply_stdin = Arc::clone(&reader_stdin);
                             thread::spawn(move || {
                                 let answer = handler(params);
@@ -676,7 +964,8 @@ impl McpHostClient {
                                 let _ = write_json_line(&reply_stdin, &reply);
                             });
                         } else {
-                            // Unattended / headless: cleanly decline immediately instead of hanging.
+                            // Unattended / headless or ambiguous concurrent call:
+                            // cleanly decline immediately instead of hanging or hijacking.
                             let reply = json!({
                                 "reply": call_id,
                                 "result": {"action": "decline"},
@@ -769,7 +1058,7 @@ impl McpHostClient {
             Arc::clone(&cancel_queue),
             Arc::clone(&closed),
         );
-        let proc = Arc::new(LiveProcess {
+        Ok(Arc::new(LiveProcess {
             stdin,
             child: Mutex::new(Some(child)),
             reader: Mutex::new(Some(reader)),
@@ -777,9 +1066,7 @@ impl McpHostClient {
             cancel_writer: Mutex::new(Some(cancel_writer)),
             pending,
             closed,
-        });
-        *slot = Some(Arc::clone(&proc));
-        Ok(proc)
+        }))
     }
 
     /// Issue one JSON-lines RPC to `tofu-mcp-host`, honoring `cancel` via `cancel {"id"}`.
@@ -1090,6 +1377,32 @@ impl McpHostClient {
         deadline: Option<Instant>,
     ) -> Result<Value, McpCallError> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let _elicitation_req_guard = if method == "call_tool" {
+            let server = params
+                .get("name")
+                .and_then(Value::as_str)
+                .and_then(parse_mcp_server_from_tool_name);
+            let mut reg = self
+                .elicitation_registry
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            reg.handler_for_current_thread().map(|handler_id| {
+                reg.active_requests.insert(id, handler_id);
+                if let Some(ref srv) = server {
+                    reg.active_by_server
+                        .entry(srv.clone())
+                        .or_default()
+                        .push((id, handler_id));
+                }
+                ActiveRequestElicitationGuard {
+                    registry: Arc::clone(&self.elicitation_registry),
+                    request_id: id,
+                    server,
+                }
+            })
+        } else {
+            None
+        };
         let waiter: PendingSlot = Arc::new((Mutex::new(None), Condvar::new()));
         {
             let mut pending = proc.pending.lock().unwrap_or_else(|e| e.into_inner());
@@ -1162,6 +1475,17 @@ impl McpHostClient {
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .remove(&id);
+                    if !proc.closed.load(Ordering::SeqCst) {
+                        let cancel_id = self.next_id.fetch_add(1, Ordering::Relaxed);
+                        enqueue_cancel_message(
+                            &proc.cancel_queue,
+                            json!({
+                                "id": cancel_id,
+                                "method": "cancel",
+                                "params": {"id": id.to_string()},
+                            }),
+                        );
+                    }
                     return Err(McpCallError::new(
                         "unavailable",
                         "MCP catalog acknowledgement timed out",
@@ -1333,7 +1657,9 @@ impl McpHostClient {
                         .map(|cwd| cwd.join(p))
                         .unwrap_or_else(|_| p.clone())
                 };
-                let uri = format!("file://{}", abs.to_string_lossy());
+                let uri = url::Url::from_file_path(&abs)
+                    .map(|u| u.to_string())
+                    .unwrap_or_else(|()| format!("file://{}", abs.to_string_lossy()));
                 let name = abs
                     .file_name()
                     .and_then(|s| s.to_str())
@@ -1547,76 +1873,15 @@ impl McpHostClient {
     }
 
     /// Close stdin (telling `tofu-mcp-host` to disconnect all servers and exit),
-    /// join the stdout reader thread, and reap the child process.
+    /// boundedly join the stdout reader/cancel writer threads, and safely
+    /// terminate (process-group kill before reap) and reap the child process.
     pub fn close(&self) {
-        let mut slot = self.process.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(proc) = slot.take() else {
-            return;
+        let proc = {
+            let mut slot = self.process.lock().unwrap_or_else(|e| e.into_inner());
+            slot.take()
         };
-        drop(slot);
-        proc.closed.store(true, Ordering::SeqCst);
-        close_cancel_queue(&proc.cancel_queue);
-        let grace = Duration::from_millis(REAP_GRACE_MS);
-        let poll = Duration::from_millis(COMMAND_POLL_MS);
-        let stdin_deadline = Instant::now() + grace;
-        // Drop stdin -> EOF signals tofu-mcp-host to disconnect and exit cleanly.
-        // Avoid hanging forever if a writer is blocked on a full stdin pipe.
-        let stdin_closed = loop {
-            match proc.stdin.try_lock() {
-                Ok(mut guard) => {
-                    guard.take();
-                    break true;
-                }
-                Err(TryLockError::Poisoned(poisoned)) => {
-                    poisoned.into_inner().take();
-                    break true;
-                }
-                Err(TryLockError::WouldBlock) => {
-                    let remaining = stdin_deadline.saturating_duration_since(Instant::now());
-                    if remaining.is_zero() {
-                        eprintln!(
-                            "tofu-core-rs mcp: stdin mutex remained busy for {}ms during close; killing host child",
-                            grace.as_millis()
-                        );
-                        break false;
-                    }
-                    thread::sleep(remaining.min(poll));
-                }
-            }
-        };
-        if !stdin_closed {
-            if let Some(mut child) = proc.child.lock().unwrap_or_else(|e| e.into_inner()).take() {
-                let _ = child.kill();
-                let _ = wait_child_for_reap_grace(&mut child, "mcp_close");
-            }
-            let join_deadline = Instant::now() + grace;
-            if let Some(reader) = proc.reader.lock().unwrap_or_else(|e| e.into_inner()).take() {
-                let _ = reader.join_until(join_deadline, "mcp_close", "reader");
-            }
-            if let Some(writer) = proc
-                .cancel_writer
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .take()
-            {
-                let _ = writer.join_until(join_deadline, "mcp_close", "cancel_writer");
-            }
-            return;
-        }
-        if let Some(reader) = proc.reader.lock().unwrap_or_else(|e| e.into_inner()).take() {
-            let _ = reader.join();
-        }
-        if let Some(writer) = proc
-            .cancel_writer
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take()
-        {
-            let _ = writer.join_until(Instant::now() + grace, "mcp_close", "cancel_writer");
-        }
-        let child = proc.child.lock().unwrap_or_else(|e| e.into_inner()).take();
-        if let Some(mut child) = child {
-            let _ = child.wait();
+        if let Some(proc) = proc {
+            shutdown_live_process(proc);
         }
     }
 }
@@ -3189,314 +3454,8 @@ done
 
         let _ = std::fs::remove_dir_all(&dir);
     }
-
-    #[cfg(unix)]
-    #[test]
-    fn on_cancel_does_not_block_when_stdin_mutex_is_held() {
-        let mut child = Command::new("/bin/sleep")
-            .arg("60")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("spawn sleep");
-        let stdin = child.stdin.take().expect("stdin");
-        let _stdout = child.stdout.take().expect("stdout");
-        let stdin = Arc::new(Mutex::new(Some(stdin)));
-        let closed = Arc::new(AtomicBool::new(false));
-        let cancel_queue = new_cancel_queue();
-        let cancel_writer = spawn_cancel_writer(
-            Arc::clone(&stdin),
-            Arc::clone(&cancel_queue),
-            Arc::clone(&closed),
-        );
-        let proc = Arc::new(LiveProcess {
-            stdin,
-            child: Mutex::new(Some(child)),
-            reader: Mutex::new(None),
-            cancel_queue,
-            cancel_writer: Mutex::new(Some(cancel_writer)),
-            pending: Arc::new(Mutex::new(HashMap::new())),
-            closed,
-        });
-        let client = Arc::new(McpHostClient::new(PathBuf::from("/nonexistent-mcp-host")));
-        let cancel = CancelToken::new();
-        let cancel_req = cancel.clone();
-        let client_req = Arc::clone(&client);
-        let proc_req = Arc::clone(&proc);
-        let (req_tx, req_rx) = std::sync::mpsc::channel();
-        let req_thread = thread::spawn(move || {
-            let res = client_req.request_on_process(
-                &proc_req,
-                "call_tool",
-                json!({"name": "slow"}),
-                Some(&cancel_req),
-                None,
-            );
-            let _ = req_tx.send(res);
-        });
-        let start = Instant::now();
-        while proc
-            .pending
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_empty()
-            && start.elapsed() < Duration::from_secs(2)
-        {
-            thread::sleep(Duration::from_millis(5));
-        }
-        // Let `request_on_process` finish writing the initial line and register `on_cancel`.
-        thread::sleep(Duration::from_millis(30));
-
-        // Hold `proc.stdin` as if another thread were blocked in `write_all` on a full pipe.
-        let stdin_guard = proc.stdin.lock().unwrap_or_else(|e| e.into_inner());
-        let cancel_caller = cancel.clone();
-        let (cancel_tx, cancel_rx) = std::sync::mpsc::channel();
-        let cancel_thread = thread::spawn(move || {
-            let accepted = cancel_caller.cancel("user_stop");
-            let _ = cancel_tx.send(accepted);
-        });
-        let cancel_res = cancel_rx.recv_timeout(Duration::from_millis(400));
-        let req_res = if cancel_res.is_ok() {
-            req_rx.recv_timeout(Duration::from_millis(400)).ok()
-        } else {
-            None
-        };
-        drop(stdin_guard);
-        proc.closed.store(true, Ordering::SeqCst);
-        close_cancel_queue(&proc.cancel_queue);
-        proc.stdin.lock().unwrap_or_else(|e| e.into_inner()).take();
-        if let Some(writer) = proc
-            .cancel_writer
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take()
-        {
-            let _ = writer.join_until(Instant::now() + Duration::from_secs(1), "test", "writer");
-        }
-        if let Some(mut c) = proc.child.lock().unwrap_or_else(|e| e.into_inner()).take() {
-            let _ = c.kill();
-            let _ = c.wait();
-        }
-        let _ = cancel_thread.join();
-        let _ = req_thread.join();
-        assert_eq!(
-            cancel_res.ok(),
-            Some(true),
-            "CancelToken::cancel blocked while MCP host stdin mutex was held"
-        );
-        let err = req_res
-            .expect("request_on_process did not unblock while stdin mutex was held")
-            .expect_err("expected cancelled error");
-        assert_eq!(err.kind, "cancelled");
-        assert!(
-            proc.pending
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .is_empty(),
-            "cancelled request id must be removed from pending"
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn on_cancel_does_not_block_on_full_pipe_and_delivers_when_writable() {
-        use std::os::unix::net::UnixStream;
-
-        // 1. Genuinely full blocking socketpair: enqueue must return immediately without blocking.
-        let (mut writer_end, reader_end) = UnixStream::pair().expect("socketpair");
-        writer_end.set_nonblocking(true).expect("nonblocking");
-        let chunk = [b'x'; 8192];
-        loop {
-            match writer_end.write(&chunk) {
-                Ok(0) => break,
-                Ok(_) => {}
-                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
-                Err(err) => panic!("unexpected fill error: {err}"),
-            }
-        }
-        writer_end.set_nonblocking(false).expect("blocking");
-        let full_stdin = Arc::new(Mutex::new(Some(writer_end)));
-        let closed = Arc::new(AtomicBool::new(false));
-        let queue = new_cancel_queue();
-        let writer_task = spawn_cancel_writer(
-            Arc::clone(&full_stdin),
-            Arc::clone(&queue),
-            Arc::clone(&closed),
-        );
-        let start = Instant::now();
-        enqueue_cancel_message(
-            &queue,
-            json!({"id": 2, "method": "cancel", "params": {"id": "1"}}),
-        );
-        enqueue_cancel_message(
-            &queue,
-            json!({"id": 3, "method": "cancel", "params": {"id": "2"}}),
-        );
-        assert!(
-            start.elapsed() < Duration::from_millis(200),
-            "enqueue_cancel_message blocked on full pipe: {:?}",
-            start.elapsed()
-        );
-        closed.store(true, Ordering::SeqCst);
-        close_cancel_queue(&queue);
-        drop(reader_end);
-        let _ = writer_task.join_until(Instant::now() + Duration::from_secs(1), "test", "writer");
-
-        // 2. Writable host stdin: exact cancel JSON line is delivered promptly.
-        let mut child = Command::new("/bin/cat")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("spawn cat");
-        let child_stdin = Arc::new(Mutex::new(child.stdin.take()));
-        let child_stdout = child.stdout.take().expect("stdout");
-        let closed2 = Arc::new(AtomicBool::new(false));
-        let queue2 = new_cancel_queue();
-        let writer_task2 = spawn_cancel_writer(
-            Arc::clone(&child_stdin),
-            Arc::clone(&queue2),
-            Arc::clone(&closed2),
-        );
-        let proc2 = Arc::new(LiveProcess {
-            stdin: child_stdin,
-            child: Mutex::new(Some(child)),
-            reader: Mutex::new(None),
-            cancel_queue: Arc::clone(&queue2),
-            cancel_writer: Mutex::new(Some(writer_task2)),
-            pending: Arc::new(Mutex::new(HashMap::new())),
-            closed: Arc::clone(&closed2),
-        });
-        let client = Arc::new(McpHostClient::new(PathBuf::from("/nonexistent-mcp-host")));
-        let cancel = CancelToken::new();
-        let cancel_req = cancel.clone();
-        let client_req = Arc::clone(&client);
-        let proc_req = Arc::clone(&proc2);
-        let req_thread = thread::spawn(move || {
-            client_req.request_on_process(
-                &proc_req,
-                "call_tool",
-                json!({}),
-                Some(&cancel_req),
-                None,
-            )
-        });
-        let mut out_reader = BufReader::new(child_stdout);
-        let mut first_line = String::new();
-        out_reader.read_line(&mut first_line).expect("read req");
-        let req_json: Value = serde_json::from_str(&first_line).expect("parse req");
-        let req_id = req_json["id"].as_u64().expect("req id");
-        thread::sleep(Duration::from_millis(20));
-        cancel.cancel("user_stop");
-        let (line_tx, line_rx) = std::sync::mpsc::channel();
-        let line_reader = thread::spawn(move || {
-            let mut cancel_line = String::new();
-            let res = out_reader.read_line(&mut cancel_line).map(|_| cancel_line);
-            let _ = line_tx.send(res);
-        });
-        let cancel_line = line_rx
-            .recv_timeout(Duration::from_secs(2))
-            .expect("cancel line not delivered promptly")
-            .expect("read cancel line");
-        let cancel_json: Value = serde_json::from_str(&cancel_line).expect("parse cancel");
-        assert_eq!(cancel_json["method"], "cancel");
-        assert_eq!(cancel_json["params"]["id"], req_id.to_string());
-        let _ = req_thread.join();
-        closed2.store(true, Ordering::SeqCst);
-        close_cancel_queue(&queue2);
-        proc2.stdin.lock().unwrap_or_else(|e| e.into_inner()).take();
-        let _ = line_reader.join();
-        if let Some(mut c) = proc2.child.lock().unwrap_or_else(|e| e.into_inner()).take() {
-            let _ = c.kill();
-            let _ = c.wait();
-        }
-        if let Some(w) = proc2
-            .cancel_writer
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take()
-        {
-            let _ = w.join_until(Instant::now() + Duration::from_secs(1), "test", "writer2");
-        };
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn close_does_not_hang_when_stdin_mutex_is_held() {
-        let mut child = Command::new("/bin/sleep")
-            .arg("60")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("spawn sleep");
-        let stdin = Arc::new(Mutex::new(child.stdin.take()));
-        let closed = Arc::new(AtomicBool::new(false));
-        let queue = new_cancel_queue();
-        let writer =
-            spawn_cancel_writer(Arc::clone(&stdin), Arc::clone(&queue), Arc::clone(&closed));
-        let proc = Arc::new(LiveProcess {
-            stdin: Arc::clone(&stdin),
-            child: Mutex::new(Some(child)),
-            reader: Mutex::new(None),
-            cancel_queue: queue,
-            cancel_writer: Mutex::new(Some(writer)),
-            pending: Arc::new(Mutex::new(HashMap::new())),
-            closed,
-        });
-        let client = Arc::new(McpHostClient::new(PathBuf::from("/nonexistent-mcp-host")));
-        *client.process.lock().unwrap_or_else(|e| e.into_inner()) = Some(proc);
-        let held = stdin.lock().unwrap_or_else(|e| e.into_inner());
-        let client_close = Arc::clone(&client);
-        let (tx, rx) = std::sync::mpsc::channel();
-        let t = thread::spawn(move || {
-            client_close.close();
-            let _ = tx.send(());
-        });
-        let closed_ok = rx.recv_timeout(Duration::from_millis(1200));
-        drop(held);
-        let _ = t.join();
-        assert!(
-            closed_ok.is_ok(),
-            "McpHostClient::close hung while stdin mutex was held"
-        );
-    }
 }
 
 #[cfg(test)]
-mod w30_saved_server_rows_tests {
-    use super::*;
-
-    #[test]
-    fn w30_read_saved_server_rows_rejects_oversized_file() {
-        let dir = tempfile::tempdir().unwrap();
-        let servers_dir = dir.path().join("mcp_servers");
-        std::fs::create_dir_all(&servers_dir).unwrap();
-        let launch = NativeNetworkLaunch {
-            owner: 7,
-            config_dir: dir.path().to_path_buf(),
-            storage_config: None,
-        };
-        assert_eq!(
-            read_saved_server_rows(&launch),
-            Some(serde_json::Map::new())
-        );
-
-        let path = servers_dir.join("7.json");
-        std::fs::write(&path, r#"{"demo":{"enabled":true}}"#).unwrap();
-        let rows = read_saved_server_rows(&launch).expect("valid JSON rows should load");
-        assert!(rows.contains_key("demo"));
-
-        // Valid JSON padded past MAX_FRAME_BODY_BYTES must be rejected.
-        let max_bytes = MAX_FRAME_BODY_BYTES;
-        let mut oversized = vec![b' '; max_bytes + 1];
-        oversized[0] = b'{';
-        oversized[max_bytes] = b'}';
-        std::fs::write(&path, &oversized).unwrap();
-        assert!(
-            read_saved_server_rows(&launch).is_none(),
-            "saved server rows exceeding MAX_FRAME_BODY_BYTES must be rejected"
-        );
-    }
-}
+#[path = "mcp_w3a_tests.rs"]
+mod w3a_tests;

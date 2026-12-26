@@ -8,7 +8,7 @@ publish = false
 
 [features]
 default = ["native-network"]
-native-network = ["dep:tofu-channels-router", "dep:getrandom", "dep:tofu-core-utils", "dep:tofu-search-native", "dep:tofu-storage-client", "dep:tofu-turn-lifecycle", "dep:tofu-resource-fabric", "dep:rustix", "dep:base64", "reqwest/socks"]
+native-network = ["dep:tofu-channels-router", "dep:tofu-core-utils", "dep:tofu-search-native", "dep:tofu-storage-client", "dep:tofu-turn-lifecycle", "dep:tofu-resource-fabric", "dep:rustix", "dep:base64", "reqwest/socks"]
 provider-streaming = ["native-network", "dep:tofu-core-rs"]
 
 [[test]]
@@ -25,7 +25,7 @@ tofu-bytes-util = { path = "../tofu-bytes-util" }
 tofu-contracts = { path = "../tofu-contracts", default-features = false }
 tofu-channels-router = { path = "../tofu-channels-router", optional = true, features = ["native-outbox"] }
 tofu-resource-fabric = { path = "../tofu-resource-fabric", optional = true }
-getrandom = { version = "0.4", optional = true }
+getrandom = "0.4"
 tofu-core-utils = { path = "../tofu-core-utils", optional = true }
 tofu-core-rs = { path = "../tofu-core-rs", optional = true }
 tofu-search-native = { path = "../tofu-search/rust", optional = true }

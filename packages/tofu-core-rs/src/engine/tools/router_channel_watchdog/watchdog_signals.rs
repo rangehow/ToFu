@@ -357,7 +357,10 @@ pub(in crate::engine::tools) fn tool_watchdog_schedule_recheck(
         }
     }
 
-    let schedule = format_once_schedule_utc(due_at_ms);
+    let due_at_utc =
+        crate::engine::tools::storage_tools::format_utc_iso8601((due_at_ms / 1000) as i64);
+    let schedule = format!("@once:{due_at_ms}");
+    let due_label = format_once_schedule_utc(due_at_ms);
     let id_seed = match idempotency_key {
         Some(key) => format!("{owner}:{}:key:{key}", cc.storage.conversation_id),
         None => format!(
@@ -382,14 +385,16 @@ pub(in crate::engine::tools) fn tool_watchdog_schedule_recheck(
         "schedule": schedule,
         "scheduled_at": now_s,
         "due_at_ms": due_at_ms,
+        "due_at_utc": due_at_utc,
+        "due_at_label": due_label,
         "status": "scheduled",
     });
     if let Some(key) = idempotency_key {
         rec["idempotency_key"] = json!(key);
     }
 
-    // Call real `scheduler.task.create` with canonical `once:YYYY-MM-DD HH:MM`,
-    // `target_conv_id`, and `command`.
+    // Call real `scheduler.task.create` with explicit UTC epoch-ms `@once:<unix_ms>`,
+    // `target_conv_id`, and `command` (timezone-safe across all host UTC offsets).
     let sched_payload = json!({
         "user_id": owner,
         "task_id": task_id,

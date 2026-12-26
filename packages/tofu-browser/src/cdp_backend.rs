@@ -89,6 +89,7 @@ const MAX_HISTORY_ENTRIES: usize = 500;
 #[derive(Debug, Clone)]
 pub(crate) struct FrameRecord {
     pub(crate) cdp_frame_id: String,
+    pub(crate) parent_cdp_frame_id: Option<String>,
     pub(crate) url: String,
     pub(crate) document_id: String,
     pub(crate) execution_context_id: Option<i64>,
@@ -107,6 +108,7 @@ pub(crate) struct TabRecord {
     pub(crate) main_frame_id: String,
     pub(crate) frames: HashMap<i64, FrameRecord>,
     pub(crate) cdp_to_numeric_frame: HashMap<String, i64>,
+    pub(crate) cdp_frame_default_context: HashMap<String, i64>,
     pub(crate) next_subframe_id: i64,
     pub(crate) load_gen: u64,
     pub(crate) console_entries: VecDeque<Value>,
@@ -126,6 +128,7 @@ impl TabRecord {
             0,
             FrameRecord {
                 cdp_frame_id: String::new(),
+                parent_cdp_frame_id: None,
                 url: "about:blank".to_owned(),
                 document_id: initial_doc.clone(),
                 execution_context_id: None,
@@ -143,6 +146,7 @@ impl TabRecord {
             main_frame_id: String::new(),
             frames,
             cdp_to_numeric_frame: HashMap::new(),
+            cdp_frame_default_context: HashMap::new(),
             next_subframe_id: 1,
             load_gen: 0,
             console_entries: VecDeque::new(),
@@ -184,6 +188,7 @@ impl TabRecord {
     pub(crate) fn ensure_frame_mapping(
         &mut self,
         cdp_frame_id: &str,
+        parent_cdp_frame_id: Option<&str>,
         is_main: bool,
         url: &str,
         loader_id: Option<&str>,
@@ -203,23 +208,44 @@ impl TabRecord {
                 .insert(cdp_frame_id.to_owned(), next);
             next
         };
+        let default_ctx = if cdp_frame_id.is_empty() {
+            None
+        } else {
+            self.cdp_frame_default_context.get(cdp_frame_id).copied()
+        };
+        let normalized_parent = parent_cdp_frame_id
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
         let entry = self.frames.entry(num_id).or_insert_with(|| FrameRecord {
             cdp_frame_id: cdp_frame_id.to_owned(),
+            parent_cdp_frame_id: if is_main {
+                None
+            } else {
+                normalized_parent.clone()
+            },
             url: url.to_owned(),
             document_id: loader_id
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned)
                 .unwrap_or_else(|| format!("headless-doc-{}-{num_id}", self.id)),
-            execution_context_id: None,
+            execution_context_id: default_ctx,
         });
         if !cdp_frame_id.is_empty() {
             entry.cdp_frame_id = cdp_frame_id.to_owned();
+        }
+        if is_main {
+            entry.parent_cdp_frame_id = None;
+        } else if normalized_parent.is_some() {
+            entry.parent_cdp_frame_id = normalized_parent;
         }
         if !url.is_empty() {
             entry.url = url.to_owned();
         }
         if let Some(lid) = loader_id.filter(|s| !s.is_empty()) {
             entry.document_id = lid.to_owned();
+        }
+        if let Some(ctx_id) = default_ctx {
+            entry.execution_context_id = Some(ctx_id);
         }
         if is_main {
             self.document_id = entry.document_id.clone();
@@ -395,16 +421,19 @@ impl OwnerHeadlessState {
         let weak_disc = Arc::downgrade(self);
         let on_disconnect = Arc::new(move || {
             if let Some(owner_state) = weak_disc.upgrade() {
-                let mut rt = owner_state
-                    .runtime
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                rt.client = None;
-                rt.tabs.clear();
-                rt.target_to_tab.clear();
-                rt.session_to_tab.clear();
-                rt.active_tab = None;
+                let dropped = {
+                    let mut rt = owner_state
+                        .runtime
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    rt.tabs.clear();
+                    rt.target_to_tab.clear();
+                    rt.session_to_tab.clear();
+                    rt.active_tab = None;
+                    rt.client.take()
+                };
                 owner_state.events_cv.notify_all();
+                drop(dropped);
             }
         });
 
@@ -421,10 +450,11 @@ impl OwnerHeadlessState {
         if client.is_closed() {
             return Err(cdp_err_to_command_err(CdpError::Disconnected, false));
         }
-        {
+        let replaced = {
             let mut rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
-            rt.client = Some(Arc::clone(&client));
-        }
+            rt.client.replace(Arc::clone(&client))
+        };
+        drop(replaced);
         Ok(client)
     }
 
@@ -543,12 +573,11 @@ impl OwnerHeadlessState {
                     "Page.frameNavigated" => {
                         let frame = &event.params["frame"];
                         let fid = frame["id"].as_str().unwrap_or("");
-                        let is_main = frame.get("parentId").is_none()
-                            || frame["parentId"].is_null()
-                            || frame["parentId"].as_str().is_none_or(str::is_empty);
+                        let parent_id = frame["parentId"].as_str().filter(|s| !s.is_empty());
+                        let is_main = parent_id.is_none();
                         let url = frame["url"].as_str().unwrap_or("");
                         let loader_id = frame["loaderId"].as_str();
-                        tab.ensure_frame_mapping(fid, is_main, url, loader_id);
+                        tab.ensure_frame_mapping(fid, parent_id, is_main, url, loader_id);
                         if is_main && !url.is_empty() {
                             tab.url = url.to_owned();
                         }
@@ -618,12 +647,14 @@ impl OwnerHeadlessState {
                                 }),
                             );
                             if is_default && !frame_id.is_empty() {
+                                tab.cdp_frame_default_context
+                                    .insert(frame_id.to_owned(), cid);
                                 if let Some(&num_id) = tab.cdp_to_numeric_frame.get(frame_id) {
                                     if let Some(frame_rec) = tab.frames.get_mut(&num_id) {
                                         frame_rec.execution_context_id = Some(cid);
                                     }
-                                } else if frame_id == tab.main_frame_id
-                                    || tab.main_frame_id.is_empty()
+                                } else if !tab.main_frame_id.is_empty()
+                                    && frame_id == tab.main_frame_id
                                 {
                                     if let Some(main) = tab.frames.get_mut(&0) {
                                         main.execution_context_id = Some(cid);
@@ -635,6 +666,7 @@ impl OwnerHeadlessState {
                     "Runtime.executionContextDestroyed" => {
                         if let Some(cid) = event.params["executionContextId"].as_i64() {
                             tab.execution_contexts.remove(&cid);
+                            tab.cdp_frame_default_context.retain(|_, v| *v != cid);
                             for frame in tab.frames.values_mut() {
                                 if frame.execution_context_id == Some(cid) {
                                     frame.execution_context_id = None;
@@ -644,6 +676,7 @@ impl OwnerHeadlessState {
                     }
                     "Runtime.executionContextsCleared" => {
                         tab.execution_contexts.clear();
+                        tab.cdp_frame_default_context.clear();
                         for frame in tab.frames.values_mut() {
                             frame.execution_context_id = None;
                         }
@@ -1611,7 +1644,7 @@ mod tests {
             assert_eq!(batch["value"]["completed"], 5);
             assert!(batch["value"]["snapshot"].is_object());
 
-            // 3. Hidden `<input type="file">` upload via direct CDP `filePaths`
+            // 3. Hidden `<input type="file">` upload via direct CDP `filePaths` + workspaceRoot confinement
             let uploaded = backend
                 .execute(
                     0,
@@ -1619,6 +1652,7 @@ mod tests {
                     &json!({
                         "tabId": tab_id,
                         "selector": ".upload-box",
+                        "workspaceRoot": tmp_root.to_string_lossy(),
                         "filePaths": [resume_path.to_string_lossy()]
                     }),
                     deadline(),
@@ -1737,5 +1771,81 @@ mod tests {
         let rt = state.runtime.lock().unwrap();
         assert_eq!(rt.active_tab, Some(2));
         assert!(rt.tabs[&2].active);
+    }
+
+    #[test]
+    fn execution_context_created_before_frame_mapping_is_preserved_by_cdp_frame_id() {
+        let state = OwnerHeadlessState::new(7, None);
+        {
+            let mut rt = state.runtime.lock().unwrap();
+            rt.tabs
+                .insert(1, TabRecord::new(1, "t1".into(), "s1".into(), true));
+            rt.session_to_tab.insert("s1".into(), 1);
+            rt.active_tab = Some(1);
+        }
+        // Subframe executionContextCreated arrives before main_frame_id or frame mapping exists:
+        // must NOT overwrite frame 0 and must attach once frame mapping arrives.
+        state.handle_cdp_event(CdpEvent {
+            session_id: Some("s1".into()),
+            method: "Runtime.executionContextCreated".into(),
+            params: json!({
+                "context": {
+                    "id": 42,
+                    "origin": "https://sub.example",
+                    "name": "",
+                    "auxData": { "frameId": "F-SUB", "isDefault": true }
+                }
+            }),
+        });
+        {
+            let rt = state.runtime.lock().unwrap();
+            let tab = &rt.tabs[&1];
+            assert_eq!(tab.frames[&0].execution_context_id, None);
+            assert_eq!(tab.cdp_frame_default_context.get("F-SUB"), Some(&42));
+        }
+        state.handle_cdp_event(CdpEvent {
+            session_id: Some("s1".into()),
+            method: "Page.frameNavigated".into(),
+            params: json!({
+                "frame": {
+                    "id": "F-MAIN",
+                    "url": "https://main.example/",
+                    "loaderId": "L-MAIN"
+                }
+            }),
+        });
+        state.handle_cdp_event(CdpEvent {
+            session_id: Some("s1".into()),
+            method: "Page.frameNavigated".into(),
+            params: json!({
+                "frame": {
+                    "id": "F-SUB",
+                    "parentId": "F-MAIN",
+                    "url": "https://sub.example/inner",
+                    "loaderId": "L-SUB"
+                }
+            }),
+        });
+        {
+            let rt = state.runtime.lock().unwrap();
+            let tab = &rt.tabs[&1];
+            assert_eq!(tab.frames[&0].execution_context_id, None);
+            assert_eq!(tab.frames[&1].cdp_frame_id, "F-SUB");
+            assert_eq!(
+                tab.frames[&1].parent_cdp_frame_id.as_deref(),
+                Some("F-MAIN")
+            );
+            assert_eq!(tab.frames[&1].execution_context_id, Some(42));
+        }
+        // Destroying context 42 clears both maps.
+        state.handle_cdp_event(CdpEvent {
+            session_id: Some("s1".into()),
+            method: "Runtime.executionContextDestroyed".into(),
+            params: json!({ "executionContextId": 42 }),
+        });
+        let rt = state.runtime.lock().unwrap();
+        let tab = &rt.tabs[&1];
+        assert_eq!(tab.frames[&1].execution_context_id, None);
+        assert!(!tab.cdp_frame_default_context.contains_key("F-SUB"));
     }
 }

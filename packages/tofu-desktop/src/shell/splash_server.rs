@@ -291,8 +291,13 @@ impl DesktopSplashServer {
 
 impl Drop for DesktopSplashServer {
     fn drop(&mut self) {
-        self.shutdown.store(true, Ordering::SeqCst);
+        // When `retire_after_handoff` or `shutdown_now` has already taken the
+        // handle, the background retire thread (or `shutdown_now`) owns the
+        // `shutdown` flag. Dropping the consumed value here must NOT flip
+        // `shutdown` early, or the splash HTTP server shuts down immediately
+        // at `mark_ready` before any client can poll `phase: "ready"`.
         if let Some(handle) = self.handle.take() {
+            self.shutdown.store(true, Ordering::SeqCst);
             let _ = handle.join();
         }
     }

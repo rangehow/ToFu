@@ -642,7 +642,8 @@ describe('diff-review-drawer surface', () => {
       readFileSync(path: string, encoding: 'utf8'): string;
     }>('node:fs');
     const { fileURLToPath } = await vi.importActual<{ fileURLToPath(url: string): string }>('node:url');
-    const here = fileURLToPath(import.meta.url).replace(/[^/]+$/, '');
+    const { dirname } = await vi.importActual<{ dirname(path: string): string }>('node:path');
+    const here = dirname(fileURLToPath(import.meta.url)) + '/';
     const css = readFileSync(`${here}surface.css`, 'utf8');
 
     expect(css).toMatch(/\.drd-host\s*\{[^}]*flex:\s*1/s);

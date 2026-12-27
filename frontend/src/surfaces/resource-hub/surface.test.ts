@@ -521,7 +521,8 @@ describe('resource-hub surface', () => {
       readFileSync(path: string, encoding: 'utf8'): string;
     }>('node:fs');
     const { fileURLToPath } = await vi.importActual<{ fileURLToPath(url: string): string }>('node:url');
-    const here = fileURLToPath(import.meta.url).replace(/[^/]+$/, '');
+    const { dirname } = await vi.importActual<{ dirname(path: string): string }>('node:path');
+    const here = dirname(fileURLToPath(import.meta.url)) + '/';
     const pillCss = readFileSync(`${here}../../styles/application/38-devices-pill.css`, 'utf8');
     const hubCss = readFileSync(`${here}surface.css`, 'utf8');
 

@@ -208,7 +208,16 @@ if [[ "$PORTABLE_ZIP" -eq 0 ]]; then
   [[ "$ARCH" != aarch64 ]] || target_arch=arm64
   compiler="$(command -v ISCC.exe || true)"
   if [[ -z "$compiler" && "$HOST_OS" != Linux ]]; then
-    compiler="/c/Program Files (x86)/Inno Setup 6/ISCC.exe"
+    local_inno=""
+    if [[ -n "${LOCALAPPDATA:-}" ]]; then
+      localappdata_unix="$(cygpath -u "$LOCALAPPDATA" 2>/dev/null || printf '%s' "$LOCALAPPDATA")"
+      local_inno="$localappdata_unix/Programs/Inno Setup 6/ISCC.exe"
+    fi
+    if [[ -n "$local_inno" && -x "$local_inno" ]]; then
+      compiler="$local_inno"
+    else
+      compiler="/c/Program Files (x86)/Inno Setup 6/ISCC.exe"
+    fi
   fi
   [[ -x "$compiler" ]] || { echo "Inno Setup compiler (ISCC.exe) is required" >&2; exit 1; }
   compile=("$compiler")
@@ -226,7 +235,8 @@ if [[ "$PORTABLE_ZIP" -eq 0 ]]; then
   MSYS2_ARG_CONV_EXCL='*' "${compile[@]}" /Qp "/O$output_win" "/F$base" \
     "/DStageDir=$stage_win" "/DTargetArch=$target_arch" "/DAppVersion=$VERSION" "$script_win"
   [[ -s "$setup" ]] || { echo "missing Windows installer: $setup" >&2; exit 1; }
-  (cd "$OUT" && sha256sum "$base.exe" > "$base.exe.sha256")
+  exe_sha="$(sha256sum "$setup" | awk '{print tolower($1)}')"
+  printf '%s  %s\n' "$exe_sha" "$(basename "$setup")" > "$setup.sha256"
   write_attestation "$setup" "windows" "$ARCH" "exe" "Windows ($ARCH)"
   echo "built: $setup"
   exit 0

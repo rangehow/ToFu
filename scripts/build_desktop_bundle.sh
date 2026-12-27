@@ -44,6 +44,9 @@ VERSION="$(tr -d '[:space:]' < "$ROOT/VERSION")"
 [[ -n "$VERSION" ]] || { echo "VERSION is empty" >&2; exit 1; }
 mkdir -p "$OUT"
 OUT="$(cd "$OUT" && pwd)"
+if [[ -n "$BIN_DIR" ]]; then
+  BIN_DIR="$(cd "$BIN_DIR" && pwd)"
+fi
 
 if [[ "$SKIP_BUILD" -eq 0 ]]; then
   make build-native
@@ -72,7 +75,12 @@ case "$HOST_OS" in
   MINGW*|MSYS*|CYGWIN*) TARGET_OS=Windows ;;
   Linux)
     # Match stage_native_bundle.sh's detection of an EXE-only cross build.
-    if [[ -n "$BIN_DIR" && -f "$BIN_DIR/tofu.exe" && ! -f "$BIN_DIR/tofu" ]]; then
+    # Use readdir via find for the Unix name: MSYS stat() resolves `tofu` to `tofu.exe`.
+    unix_tofu=""
+    if [[ -n "$BIN_DIR" && -d "$BIN_DIR" ]]; then
+      unix_tofu="$(find "$BIN_DIR" -maxdepth 1 -name tofu -print -quit 2>/dev/null)"
+    fi
+    if [[ -n "$BIN_DIR" && -f "$BIN_DIR/tofu.exe" && -z "$unix_tofu" ]]; then
       TARGET_OS=Windows
       [[ "$PORTABLE_ZIP" -eq 0 ]] || { echo "portable ZIP requires Windows" >&2; exit 2; }
     fi

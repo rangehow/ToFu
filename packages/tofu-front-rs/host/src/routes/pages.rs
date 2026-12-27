@@ -983,11 +983,22 @@ fn load_assembled_index_template(project_root: &Path) -> Result<Arc<str>, String
     if html.matches(APP_ASSET_MARKER).count() != 1 {
         return Err("index.html must contain exactly one app asset marker".to_owned());
     }
-    let app_frags_dir = project_root
+    let bundled_frags_dir = project_root
+        .join("static")
+        .join("application-shell")
+        .join("fragments");
+    let source_frags_dir = project_root
         .join("frontend")
         .join("src")
         .join("application-shell")
         .join("fragments");
+    // Lean prebuilt bundles intentionally omit `frontend/src` and stage these
+    // fragments under `static/application-shell/fragments/` instead.
+    let app_frags_dir = if bundled_frags_dir.is_dir() {
+        bundled_frags_dir
+    } else {
+        source_frags_dir
+    };
     html = inject_named_markers_tracked(
         html,
         "APPLICATION_SHELL_FRAGMENT:",
@@ -1058,6 +1069,15 @@ pub(crate) fn application_shell_health(project_root: &Path) -> Result<(), String
     let asset = project_root.join("static").join("vite").join(source);
     if !asset.is_file() {
         return Err(format!("Vite entry asset missing: {}", asset.display()));
+    }
+    // A shell whose `APPLICATION_SHELL_FRAGMENT:*` fragments could not be read
+    // still contains unresolved marker comments; fail closed instead of serving
+    // a degraded page where lazy workspaces (`#/world`, etc.) cannot mount.
+    let assembled = load_assembled_index_template(project_root)?;
+    if assembled.contains("APPLICATION_SHELL_FRAGMENT:") {
+        return Err(
+            "application shell has unresolved APPLICATION_SHELL_FRAGMENT markers".to_owned(),
+        );
     }
     Ok(())
 }
@@ -1773,6 +1793,56 @@ mod trading_replay_page_tests {
         assert!(html.contains("static/styles-"), "{html}");
         assert!(html.contains("static/project-integration-"), "{html}");
         assert!(!html.contains("?v=0.19.4"), "{html}");
+    }
+
+    #[test]
+    fn prebuilt_bundle_assembles_shell_from_static_fragments_and_fails_closed_if_missing() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let static_dir = root.path().join("static");
+        let assets_dir = static_dir.join("vite/assets");
+        std::fs::create_dir_all(&assets_dir).unwrap();
+        std::fs::create_dir_all(static_dir.join("styles.css").parent().unwrap()).unwrap();
+        std::fs::write(static_dir.join("styles.css"), "body{color:red}").unwrap();
+        std::fs::write(
+            static_dir.join("project-integration.css"),
+            ".integration{color:blue}",
+        )
+        .unwrap();
+        std::fs::write(assets_dir.join("main-TEST01.js"), "export {};").unwrap();
+        std::fs::write(
+            static_dir.join("vite/manifest.json"),
+            r#"{
+                "frontend/src/main.ts": {"file": "assets/main-TEST01.js", "isEntry": true}
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.path().join("index.html"),
+            "<!doctype html><html><head>\
+             <link rel=\"stylesheet\" href=\"static/styles.css\">\
+             <link rel=\"stylesheet\" href=\"static/project-integration.css\">\
+             <!-- TOFU_APP_ASSETS --></head><body>\
+             <!-- APPLICATION_SHELL_FRAGMENT:world_workspace -->\
+             </body></html>",
+        )
+        .unwrap();
+
+        // Prebuilt bundle has NO `frontend/` directory: fragments ship under static/.
+        let bundled_frag = static_dir.join("application-shell/fragments/world_workspace.html");
+        std::fs::create_dir_all(bundled_frag.parent().unwrap()).unwrap();
+        std::fs::write(&bundled_frag, "<div id=\"worldPageContainer\"></div>\n").unwrap();
+
+        assert_eq!(super::application_shell_health(root.path()), Ok(()));
+        let assembled = super::load_assembled_index_template(root.path()).expect("assembled");
+        assert!(
+            assembled.contains("id=\"worldPageContainer\""),
+            "{assembled}"
+        );
+        assert!(!assembled.contains("APPLICATION_SHELL_FRAGMENT:"));
+
+        // Removing the fragment (e.g. incomplete install) must fail shell health closed.
+        std::fs::remove_file(&bundled_frag).unwrap();
+        assert!(super::application_shell_health(root.path()).is_err());
     }
 
     #[tokio::test]

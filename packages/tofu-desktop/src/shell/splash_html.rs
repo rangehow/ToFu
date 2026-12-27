@@ -639,8 +639,10 @@ pre {{
   }}
 
   async function poll() {{
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => {{ ctrl.abort(); }}, 3000);
     try {{
-      const res = await fetch("/status.json", {{ cache: "no-store" }});
+      const res = await fetch("/status.json", {{ cache: "no-store", signal: ctrl.signal }});
       if (res.ok) {{
         const data = await res.json();
         render(data);
@@ -648,7 +650,10 @@ pre {{
           return;
         }}
       }}
-    }} catch (_) {{}}
+    }} catch (_) {{
+    }} finally {{
+      clearTimeout(timer);
+    }}
     setTimeout(poll, 220);
   }}
   poll();

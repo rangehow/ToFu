@@ -29,7 +29,8 @@ const { readFileSync, readdirSync } = await vi.importActual<{
 }>('node:fs');
 const { fileURLToPath } = await vi.importActual<{ fileURLToPath(url: string): string }>('node:url');
 
-const HERE = fileURLToPath(import.meta.url).replace(/[^/]+$/, '');
+const { dirname } = await vi.importActual<{ dirname(path: string): string }>('node:path');
+const HERE = dirname(fileURLToPath(import.meta.url)) + '/';
 const SHEET_PATHS = [
   ...[`${HERE}../../styles/application/`, `${HERE}../../styles/settings/`].flatMap((dir) =>
     readdirSync(dir).filter((name) => name.endsWith('.css')).map((name) => dir + name)),

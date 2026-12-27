@@ -25,8 +25,12 @@ const { readFileSync, readdirSync } = await vi.importActual<{
   readdirSync(path: string, options: { recursive: true }): string[];
 }>('node:fs');
 const { fileURLToPath } = await vi.importActual<{ fileURLToPath(url: string): string }>('node:url');
+const { dirname, resolve } = await vi.importActual<{
+  dirname(path: string): string;
+  resolve(...paths: string[]): string;
+}>('node:path');
 
-const SRC = fileURLToPath(import.meta.url).replace(/ui\/[^/]+$/, '');
+const SRC = resolve(dirname(fileURLToPath(import.meta.url)), '..') + '/';
 const FILES = readdirSync(SRC, { recursive: true }).map((path) => path.replace(/\\/g, '/'))
   .filter((path) => /\.(ts|js|html|json|css)$/.test(path))
   .filter((path) => !/(^|\/)[^/]*generated[^/]*$|\.test\.ts$|\.d\.ts$|^runtime\/app-runtime\.js$|\/fixtures\//.test(path));

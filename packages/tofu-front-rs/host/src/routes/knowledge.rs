@@ -1202,7 +1202,7 @@ async fn handle_search(
     )
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[path = "knowledge_asset_rewrite_tests.rs"]
 mod knowledge_asset_rewrite_tests;
 

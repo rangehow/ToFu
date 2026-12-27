@@ -17,8 +17,8 @@ import { fileURLToPath } from 'node:url';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const nodeBin = process.execPath;
-const tscBin = path.join(root, 'node_modules/.bin/tsc');
-const vitestBin = path.join(root, 'node_modules/.bin/vitest');
+const tscEntry = path.join(root, 'node_modules', 'typescript', 'bin', 'tsc');
+const vitestEntry = path.join(root, 'node_modules', 'vitest', 'vitest.mjs');
 
 function listMatchingFiles(directory, suffix) {
   const full = path.join(root, directory);
@@ -40,8 +40,8 @@ function buildCheckTasks({ includeUnit, only }) {
   const tasks = [
     // Longest-running tasks first (LPT) so slow gates start immediately.
     { name: 'check:node-tests', cmd: nodeBin, args: ['--test', ...nodeTestFiles] },
-    { name: 'typecheck', cmd: tscBin, args: ['-p', 'tsconfig.json', '--noEmit'] },
-    ...(includeUnit ? [{ name: 'test:unit', cmd: vitestBin, args: ['run'] }] : []),
+    { name: 'typecheck', cmd: nodeBin, args: [tscEntry, '-p', 'tsconfig.json', '--noEmit'] },
+    ...(includeUnit ? [{ name: 'test:unit', cmd: nodeBin, args: [vitestEntry, 'run'] }] : []),
     {
       name: 'check:api-contract',
       cmd: nodeBin,

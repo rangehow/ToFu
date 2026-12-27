@@ -309,23 +309,26 @@ mod tests {
         let valid = r#"{"user_id":1,"state":"done","duration":8.0}"#;
         let manifest_path = job.join("job.json");
 
-        let real_manifest = tmp.path().join("real-job.json");
-        fs::write(&real_manifest, valid).unwrap();
-        std::os::unix::fs::symlink(&real_manifest, &manifest_path).unwrap();
-        let resp = handle(
-            &routes,
-            &Method::GET,
-            poll,
-            None,
-            &headers,
-            b"",
-            Some(&principal(1)),
-            "symlink-job",
-        )
-        .await
-        .unwrap();
-        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
-        fs::remove_file(&manifest_path).unwrap();
+        #[cfg(unix)]
+        {
+            let real_manifest = tmp.path().join("real-job.json");
+            fs::write(&real_manifest, valid).unwrap();
+            std::os::unix::fs::symlink(&real_manifest, &manifest_path).unwrap();
+            let resp = handle(
+                &routes,
+                &Method::GET,
+                poll,
+                None,
+                &headers,
+                b"",
+                Some(&principal(1)),
+                "symlink-job",
+            )
+            .await
+            .unwrap();
+            assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+            fs::remove_file(&manifest_path).unwrap();
+        }
 
         fs::write(&manifest_path, valid).unwrap();
         let resp = handle(
@@ -343,26 +346,29 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::OK);
         fs::remove_file(&manifest_path).unwrap();
 
-        crate::test_fs_helpers::make_fifo(&manifest_path);
-        let resp = crate::test_fs_helpers::run_async_no_fifo_block(
-            &manifest_path,
-            false,
-            "finished_poll FIFO",
-            handle(
-                &routes,
-                &Method::GET,
-                poll,
-                None,
-                &headers,
-                b"",
-                Some(&principal(1)),
-                "fifo-job",
-            ),
-        )
-        .await
-        .unwrap();
-        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
-        fs::remove_file(&manifest_path).unwrap();
+        #[cfg(unix)]
+        {
+            crate::test_fs_helpers::make_fifo(&manifest_path);
+            let resp = crate::test_fs_helpers::run_async_no_fifo_block(
+                &manifest_path,
+                false,
+                "finished_poll FIFO",
+                handle(
+                    &routes,
+                    &Method::GET,
+                    poll,
+                    None,
+                    &headers,
+                    b"",
+                    Some(&principal(1)),
+                    "fifo-job",
+                ),
+            )
+            .await
+            .unwrap();
+            assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+            fs::remove_file(&manifest_path).unwrap();
+        }
 
         let mut payload =
             serde_json::to_string(&json!({"user_id":1,"state":"done","duration":8.0})).unwrap();

@@ -290,8 +290,26 @@ fn checkout_in<'a>(mut ancestors: impl Iterator<Item = &'a Path>) -> Option<Path
         .map(tofu_manager::win32::canonical_path)
 }
 
+fn is_exact_case_file(path: &Path) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        return false;
+    };
+    fs::read_dir(parent)
+        .map(|entries| {
+            entries
+                .filter_map(|e| e.ok())
+                .any(|e| e.file_name() == name && e.path().is_file())
+        })
+        .unwrap_or(false)
+}
+
 fn existing_binary_with_suffix(base: PathBuf, suffix: &str) -> Option<PathBuf> {
-    if base.is_file() {
+    // On Windows, `Path::is_file` is case-insensitive on NTFS, so checking
+    // `Tofu.exe` must not match an existing bare CLI `tofu.exe` in the same dir.
+    if is_exact_case_file(&base) {
         return Some(base);
     }
     if suffix.is_empty() {
@@ -300,7 +318,7 @@ fn existing_binary_with_suffix(base: PathBuf, suffix: &str) -> Option<PathBuf> {
     let mut name = base.as_os_str().to_os_string();
     name.push(suffix);
     let candidate = PathBuf::from(name);
-    candidate.is_file().then_some(candidate)
+    is_exact_case_file(&candidate).then_some(candidate)
 }
 
 pub(super) fn existing_binary(base: PathBuf) -> Option<PathBuf> {

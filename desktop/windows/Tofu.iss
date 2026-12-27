@@ -38,13 +38,12 @@ SolidCompression=yes
 ShowLanguageDialog=auto
 CloseApplications=yes
 CloseApplicationsFilter=*.exe
-CloseApplicationsForce=yes
 RestartApplications=no
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
-Name: "chinesesimplified"; MessagesFile: "compiler:Languages\ChineseSimplified.isl"
-Name: "chinesetraditional"; MessagesFile: "compiler:Languages\ChineseTraditional.isl"
+Name: "chinesesimplified"; MessagesFile: "lang\ChineseSimplified.isl"
+Name: "chinesetraditional"; MessagesFile: "lang\ChineseTraditional.isl"
 
 [CustomMessages]
 english.WelcomeSubtitle=This will install Tofu Desktop — your standalone local AI workspace, native storage engine, and optional Computer Control & Resource Fabric node.%n%nRunning Tofu services will be stopped cleanly before files are updated. Your conversations, settings, and local data are always preserved.

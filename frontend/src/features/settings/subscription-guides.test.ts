@@ -1,9 +1,14 @@
 // @vitest-environment jsdom
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   getSubscriptionGuide, renderSubscriptionGuide, subscriptionDisplayName,
 } from './subscription-guides';
 import { createSubscriptionAccountView } from './oauth-account-view';
+
+const NativeNumberFormat = Intl.NumberFormat;
+vi.spyOn(Intl, 'NumberFormat').mockImplementation(function (locales?: Intl.LocalesArgument, options?: Intl.NumberFormatOptions) {
+  return new NativeNumberFormat(locales === undefined ? 'en-US' : locales, options);
+});
 
 const ALL_SUBSCRIPTIONS = [
   'codex', 'claude', 'antigravity', 'catpaw', 'kimi',

@@ -9,6 +9,8 @@ use std::fs::DirBuilder;
 #[cfg(unix)]
 use std::fs::File;
 use std::io::{self, Write};
+#[cfg(not(unix))]
+use std::io::{Seek, SeekFrom};
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::Path;
@@ -152,10 +154,14 @@ fn append_log_bytes(log_dir: &Path, bytes: &[u8]) -> io::Result<()> {
         ));
     }
     let log_path = log_dir.join("frontend.log");
+    // Open with write access (`GENERIC_WRITE`) rather than `append(true)`
+    // (`FILE_APPEND_DATA` only): on Windows `LockFileEx` denies locking an
+    // append-only handle with ERROR_ACCESS_DENIED. Seek to end AFTER acquiring
+    // the exclusive lock so concurrent writers still append atomically.
     let mut file = match std::fs::symlink_metadata(&log_path) {
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
             match std::fs::OpenOptions::new()
-                .append(true)
+                .write(true)
                 .create_new(true)
                 .open(&log_path)
             {
@@ -165,7 +171,10 @@ fn append_log_bytes(log_dir: &Path, bytes: &[u8]) -> io::Result<()> {
                     if meta.file_type().is_symlink() || !meta.is_file() {
                         return Err(io::Error::other("Diagnostic target is not a regular file"));
                     }
-                    std::fs::OpenOptions::new().append(true).open(&log_path)?
+                    std::fs::OpenOptions::new()
+                        .write(true)
+                        .truncate(false)
+                        .open(&log_path)?
                 }
                 Err(err) => return Err(err),
             }
@@ -174,7 +183,10 @@ fn append_log_bytes(log_dir: &Path, bytes: &[u8]) -> io::Result<()> {
             if meta.file_type().is_symlink() || !meta.is_file() {
                 return Err(io::Error::other("Diagnostic target is not a regular file"));
             }
-            std::fs::OpenOptions::new().append(true).open(&log_path)?
+            std::fs::OpenOptions::new()
+                .write(true)
+                .truncate(false)
+                .open(&log_path)?
         }
         Err(err) => return Err(err),
     };
@@ -182,6 +194,7 @@ fn append_log_bytes(log_dir: &Path, bytes: &[u8]) -> io::Result<()> {
         return Err(io::Error::other("Diagnostic target is not a regular file"));
     }
     fs2::FileExt::lock_exclusive(&file)?;
+    file.seek(SeekFrom::End(0))?;
     file.write_all(bytes)?;
     file.sync_all()?;
     Ok(())
@@ -220,9 +233,14 @@ mod tests {
         let (relayed, dropped) = append(&log_dir, "req-1", "sess-1", &entries).unwrap();
         assert_eq!(relayed, 1);
         assert_eq!(dropped, 0);
+        let second = vec![json!({"lv": "warn", "msg": "second append"})];
+        let (relayed2, _) = append(&log_dir, "req-2", "sess-2", &second).unwrap();
+        assert_eq!(relayed2, 1);
         let written = std::fs::read_to_string(log_dir.join("frontend.log")).unwrap();
         assert!(written.contains("[ERROR]"));
         assert!(written.contains("browser crash"));
         assert!(written.contains("×2"));
+        assert!(written.contains("second append"));
+        assert!(written.find("browser crash").unwrap() < written.find("second append").unwrap());
     }
 }

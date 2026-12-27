@@ -3,8 +3,9 @@ const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const { tmpdir } = require('node:os');
 const { join } = require('node:path');
+const { pathToFileURL } = require('node:url');
 
-const MODULE = join(__dirname, '..', 'scripts', 'frontend_bundle_canary.mjs');
+const MODULE_URL = pathToFileURL(join(__dirname, '..', 'scripts', 'frontend_bundle_canary.mjs')).href;
 
 function denied(code) {
   const error = new Error(`mkdtemp refused with ${code}`);
@@ -13,7 +14,7 @@ function denied(code) {
 }
 
 test('scratch roots keep a rw tmpfs first and always end with the OS temp dir', async () => {
-  const { canaryScratchRoots, canaryScratchRoot } = await import(MODULE);
+  const { canaryScratchRoots, canaryScratchRoot } = await import(MODULE_URL);
   const roots = canaryScratchRoots();
 
   assert.equal(roots.at(-1), tmpdir());
@@ -22,11 +23,12 @@ test('scratch roots keep a rw tmpfs first and always end with the OS temp dir', 
 });
 
 test('a refused preferred root falls through to the next writable one', async () => {
-  const { canaryScratchProfile } = await import(MODULE);
+  const { canaryScratchProfile } = await import(MODULE_URL);
   const tried = [];
   const profile = await canaryScratchProfile({
     roots: ['/run/user/1000', '/dev/shm', '/scratch'],
-    makeTemp: async (candidate) => {
+    makeTemp: async (rawCandidate) => {
+      const candidate = rawCandidate.replace(/\\/g, '/');
       tried.push(candidate);
       if (!candidate.startsWith('/scratch/')) throw denied('EACCES');
       return candidate;
@@ -42,13 +44,13 @@ test('a refused preferred root falls through to the next writable one', async ()
 });
 
 test('an unrelated mkdtemp failure is not retried against other roots', async () => {
-  const { canaryScratchProfile } = await import(MODULE);
+  const { canaryScratchProfile } = await import(MODULE_URL);
   const tried = [];
 
   await assert.rejects(() => canaryScratchProfile({
     roots: ['/a', '/b'],
-    makeTemp: async (candidate) => {
-      tried.push(candidate);
+    makeTemp: async (rawCandidate) => {
+      tried.push(rawCandidate.replace(/\\/g, '/'));
       throw denied('ENOSPC');
     },
   }), /ENOSPC/);
@@ -56,7 +58,7 @@ test('an unrelated mkdtemp failure is not retried against other roots', async ()
 });
 
 test('every refused root is named instead of failing as a bare EACCES', async () => {
-  const { canaryScratchProfile } = await import(MODULE);
+  const { canaryScratchProfile } = await import(MODULE_URL);
 
   await assert.rejects(() => canaryScratchProfile({
     roots: ['/run/user/1000', '/dev/shm'],
@@ -65,7 +67,7 @@ test('every refused root is named instead of failing as a bare EACCES', async ()
 });
 
 test('awaitBoot waits past ready until both catalog requests are observed while progress renews the watchdog', async (t) => {
-  const { awaitBoot } = await import(MODULE);
+  const { awaitBoot } = await import(MODULE_URL);
   assert.equal(typeof awaitBoot, 'function');
   t.mock.timers.enable({ apis: ['setTimeout'] });
 
@@ -109,7 +111,7 @@ test('awaitBoot waits past ready until both catalog requests are observed while 
 });
 
 test('awaitBoot resolves on watchdog expiry when ready is already true so caller reports missing catalog', async () => {
-  const { awaitBoot } = await import(MODULE);
+  const { awaitBoot } = await import(MODULE_URL);
 
   const progress = { count: 1 };
   const ready = { value: true };
@@ -124,7 +126,7 @@ test('awaitBoot resolves on watchdog expiry when ready is already true so caller
 });
 
 test('awaitBoot rejects on watchdog expiry when ready is still false', async () => {
-  const { awaitBoot } = await import(MODULE);
+  const { awaitBoot } = await import(MODULE_URL);
 
   await assert.rejects(() => awaitBoot(
     { count: 0 }, [], [], { value: false },
@@ -133,7 +135,7 @@ test('awaitBoot rejects on watchdog expiry when ready is still false', async () 
 });
 
 test('awaitBoot resolves immediately when a page or fatal console error arrives', async () => {
-  const { awaitBoot } = await import(MODULE);
+  const { awaitBoot } = await import(MODULE_URL);
 
   const pageErrors = [];
   let signal = null;
@@ -145,4 +147,33 @@ test('awaitBoot resolves immediately when a page or fatal console error arrives'
   signal();
   await wait;
   assert.equal(signal, null);
+});
+
+test('chromiumCandidates discovers Windows Chrome, Edge, and .exe PATH entries on win32', async () => {
+  const { chromiumCandidates } = await import(MODULE_URL);
+  const { join } = require('node:path');
+  const candidates = chromiumCandidates({
+    platform: 'win32',
+    home: 'C:\\Users\\tester',
+    env: {
+      PATH: ['C:\\tools\\bin', ''].join(';'),
+      'PROGRAMFILES(X86)': 'C:\\Program Files (x86)',
+      PROGRAMFILES: 'C:\\Program Files',
+      LOCALAPPDATA: 'C:\\Users\\tester\\AppData\\Local',
+    },
+  });
+
+  assert.ok(candidates.includes(join('C:\\tools\\bin', 'google-chrome.exe')));
+  assert.ok(candidates.includes(join('C:\\Program Files (x86)', 'Google', 'Chrome', 'Application', 'chrome.exe')));
+  assert.ok(candidates.includes(join('C:\\Program Files (x86)', 'Microsoft', 'Edge', 'Application', 'msedge.exe')));
+  assert.ok(candidates.includes(join('C:\\Program Files', 'Google', 'Chrome', 'Application', 'chrome.exe')));
+});
+
+test('chromiumCandidates keeps explicit TOFU_CHROMIUM first on every platform', async () => {
+  const { chromiumCandidates } = await import(MODULE_URL);
+  const candidates = chromiumCandidates({
+    platform: 'win32',
+    env: { TOFU_CHROMIUM: 'D:\\browsers\\chrome.exe', PATH: '' },
+  });
+  assert.equal(candidates[0], 'D:\\browsers\\chrome.exe');
 });

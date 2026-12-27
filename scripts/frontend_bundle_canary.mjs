@@ -50,11 +50,16 @@ function contentType(file) {
   return CONTENT_TYPES[path.extname(file).toLowerCase()] || 'application/octet-stream';
 }
 
-function chromiumCandidates() {
+export function chromiumCandidates({
+  env = process.env,
+  platform = process.platform,
+  home = homedir(),
+} = {}) {
+  const isWin = platform === 'win32';
   const candidates = [];
-  const configured = (process.env.TOFU_CHROMIUM || '').trim();
+  const configured = (env.TOFU_CHROMIUM || '').trim();
   if (configured) candidates.push(configured);
-  const roots = [process.env.PLAYWRIGHT_BROWSERS_PATH, path.join(homedir(), '.cache/ms-playwright')]
+  const roots = [env.PLAYWRIGHT_BROWSERS_PATH, path.join(home, '.cache/ms-playwright')]
     .filter(Boolean);
   for (const root of roots) {
     let entries = [];
@@ -72,18 +77,36 @@ function chromiumCandidates() {
         return b - a;
       });
     for (const version of versions) {
-      for (const relative of [
-        'chrome-headless-shell-linux64/chrome-headless-shell',
-        'chrome-linux/headless_shell',
-        'chrome-linux/chrome',
-      ]) {
-        candidates.push(path.join(root, version, relative));
+      const relatives = isWin
+        ? [
+          'chrome-headless-shell-win64/chrome-headless-shell.exe',
+          'chrome-win64/chrome.exe',
+        ]
+        : [
+          'chrome-headless-shell-linux64/chrome-headless-shell',
+          'chrome-linux/headless_shell',
+          'chrome-linux/chrome',
+        ];
+      for (const relative of relatives) {
+        candidates.push(path.join(root, version, ...relative.split('/')));
       }
     }
   }
   for (const name of ['chrome-headless-shell', 'chromium', 'chromium-browser', 'google-chrome']) {
-    for (const directory of (process.env.PATH || '').split(path.delimiter)) {
-      if (directory) candidates.push(path.join(directory, name));
+    for (const directory of (env.PATH || '').split(path.delimiter)) {
+      if (!directory) continue;
+      candidates.push(path.join(directory, name));
+      if (isWin) candidates.push(path.join(directory, `${name}.exe`));
+    }
+  }
+  if (isWin) {
+    for (const base of [env['PROGRAMFILES(X86)'], env.PROGRAMFILES].filter(Boolean)) {
+      candidates.push(path.join(base, 'Google', 'Chrome', 'Application', 'chrome.exe'));
+      candidates.push(path.join(base, 'Microsoft', 'Edge', 'Application', 'msedge.exe'));
+      candidates.push(path.join(base, 'Chromium', 'Application', 'chrome.exe'));
+    }
+    if (env.LOCALAPPDATA) {
+      candidates.push(path.join(env.LOCALAPPDATA, 'Google', 'Chrome', 'Application', 'chrome.exe'));
     }
   }
   return candidates;

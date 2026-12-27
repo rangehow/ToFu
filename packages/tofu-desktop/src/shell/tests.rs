@@ -26,6 +26,13 @@ fn bilingual_splash_html_embeds_brand_icon_and_escapes_version() {
     assert!(en.contains("Preparing local workspace"));
     assert!(en.contains("Auto-Switch Free Port & Start"));
 
+    // Handoff resilience: bfcache restores and missed cross-origin redirects must
+    // never leave a splash page polling a retired server forever.
+    assert!(zh.contains("window.addEventListener(\"pageshow\""));
+    assert!(zh.contains("failCount >= 30"));
+    assert!(zh.contains("本地服务连接已断开"));
+    assert!(zh.contains("window.close()"));
+
     let workspace_geometry = compute_surface_geometry(
         SurfaceKind::Workspace,
         Some(WorkArea {
@@ -115,4 +122,40 @@ fn splash_server_serves_status_enforces_csrf_and_delivers_recovery_action() {
     assert_eq!(action, SplashAction::RetryAutoPort);
     sender.join().expect("sender joined");
     server.shutdown_now();
+}
+
+#[test]
+fn splash_server_serves_ready_status_through_retire_handoff_window() {
+    let server =
+        DesktopSplashServer::start(DesktopLang::Zh, "0.20.0".into()).expect("start splash");
+    let port = server.port();
+    server.set_step(SplashStep::Server);
+    server.mark_ready("http://127.0.0.1:15003/?desktop=1");
+    // `retire_after_handoff` consumes `self`; dropping it must not trigger an
+    // immediate shutdown before the splash page has polled `phase: "ready"`.
+    server.retire_after_handoff();
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    let mut observed_ready = false;
+    while std::time::Instant::now() < deadline {
+        if let Ok(resp) = crate::loopback_http::get_json("127.0.0.1", port, "/status.json", 1.0) {
+            assert_eq!(resp.status, 200);
+            if resp.json["phase"] == "ready" {
+                assert_eq!(resp.json["targetUrl"], "http://127.0.0.1:15003/?desktop=1");
+                observed_ready = true;
+                break;
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(30));
+    }
+    assert!(
+        observed_ready,
+        "splash server retired before serving ready state"
+    );
+
+    // Grace window (900ms) after first ready observation keeps serving.
+    std::thread::sleep(std::time::Duration::from_millis(150));
+    let second = crate::loopback_http::get_json("127.0.0.1", port, "/status.json", 1.0)
+        .expect("second poll within handoff grace window");
+    assert_eq!(second.json["phase"], "ready");
 }

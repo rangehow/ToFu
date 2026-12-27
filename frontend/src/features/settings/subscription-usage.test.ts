@@ -18,6 +18,11 @@ vi.mock('../../i18n', () => ({
 vi.mock('./panel-read-session', () => ({ currentSettingsReadSession: () => session }));
 
 const USAGE_PATH = '/api/v4/oauth/usage';
+const NativeNumberFormat = Intl.NumberFormat;
+// compactTokens uses Intl.NumberFormat(undefined); pin default locale so zh-CN hosts don't format 1.2M as 123.5万.
+vi.spyOn(Intl, 'NumberFormat').mockImplementation(function (locales?: Intl.LocalesArgument, options?: Intl.NumberFormatOptions) {
+  return new NativeNumberFormat(locales === undefined ? 'en-US' : locales, options);
+});
 const QUOTAS_PATH = '/api/v4/oauth/usage/quotas';
 const COMMANDS_PATH = '/api/v4/oauth/accounts/commands';
 

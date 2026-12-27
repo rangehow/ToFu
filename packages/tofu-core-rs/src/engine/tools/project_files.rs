@@ -286,7 +286,12 @@ mod portable_scoped {
             let (dirs, leaf) = segments.split_at(segments.len() - 1);
             let parent = self.resolve_parent(dirs, false)?;
             let mut file = open_regular_read(&parent.join(&leaf[0]))?;
-            let bytes = tofu_bytes_util::read_open_regular_bounded(&mut file, HARD_READ_MAX_BYTES)?;
+            let meta = file.metadata()?;
+            let bytes = tofu_bytes_util::read_open_regular_bounded(
+                &mut file,
+                &meta,
+                HARD_READ_MAX_BYTES as u64,
+            )?;
             (self.authorize)(FileAccess::Write(&rel))?;
             Ok(bytes)
         }
@@ -304,8 +309,12 @@ mod portable_scoped {
             let target = parent.join(&leaf[0]);
             {
                 let mut current = open_regular_read(&target)?;
-                let current_bytes =
-                    tofu_bytes_util::read_open_regular_bounded(&mut current, HARD_READ_MAX_BYTES)?;
+                let current_meta = current.metadata()?;
+                let current_bytes = tofu_bytes_util::read_open_regular_bounded(
+                    &mut current,
+                    &current_meta,
+                    HARD_READ_MAX_BYTES as u64,
+                )?;
                 if current_bytes != previous {
                     return Err(changed());
                 }

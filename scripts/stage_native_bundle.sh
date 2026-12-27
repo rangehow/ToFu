@@ -92,7 +92,11 @@ else
   case "$(uname -s)" in
     MINGW*|MSYS*|CYGWIN*) EXE_SUFFIX=".exe" ;;
   esac
-  if [[ -z "$EXE_SUFFIX" && -f "${BIN_DIR}/tofu.exe" && ! -f "${BIN_DIR}/tofu" ]]; then
+  unix_tofu=""
+  if [[ -n "${BIN_DIR:-}" && -d "$BIN_DIR" ]]; then
+    unix_tofu="$(find "$BIN_DIR" -maxdepth 1 -name tofu -print -quit 2>/dev/null)"
+  fi
+  if [[ -z "$EXE_SUFFIX" && -f "${BIN_DIR}/tofu.exe" && -z "$unix_tofu" ]]; then
     EXE_SUFFIX=".exe"
   fi
 fi
@@ -158,6 +162,16 @@ for entry in static/*; do
     *) cp -a "$entry" "$STAGE/static/" ;;
   esac
 done
+# Server-composed application-shell fragments live in frontend/src in a source
+# checkout, which lean bundles omit; publish them under static/ so the native
+# server's pages route can inject them into index.html at request time.
+APP_FRAGMENTS_SRC="frontend/src/application-shell/fragments"
+[[ -d "$APP_FRAGMENTS_SRC" ]] || {
+  echo "missing application-shell fragments: $APP_FRAGMENTS_SRC" >&2
+  exit 1
+}
+mkdir -p "$STAGE/static/application-shell/fragments"
+cp -a "$APP_FRAGMENTS_SRC"/*.html "$STAGE/static/application-shell/fragments/"
 cp -a "static/vite/manifest.json" "$STAGE/static/vite/manifest.json"
 
 # Copy ONLY the exact assets referenced in static/vite/manifest.json.

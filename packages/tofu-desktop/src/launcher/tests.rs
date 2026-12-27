@@ -193,7 +193,7 @@ fn app_root_and_binary_discovery_follow_precedence_and_fail_closed() {
     assert!(looks_like_app_root(&root));
     assert_eq!(
         find_checkout_upward(&root.join("nested/sub")),
-        Some(fs::canonicalize(&root).expect("canonical root"))
+        Some(tofu_manager::win32::canonical_path(&root))
     );
 
     let packaged = root.join("packaged");
@@ -487,10 +487,13 @@ fn tray_command_propagates_supervisor_port_and_logs_dir() {
             .and_then(|v| v.as_deref()),
         Some("app")
     );
+    let expected_shell_profile = std::path::Path::new("/opt/tofu-workspace")
+        .join("data")
+        .join("app-shell");
     assert_eq!(
         envs.get("TOFU_DESKTOP_SHELL_PROFILE")
             .and_then(|v| v.as_deref()),
-        Some("/opt/tofu-workspace/data/app-shell")
+        expected_shell_profile.to_str()
     );
     assert!(envs.contains_key("TOFU_DESKTOP_LAUNCHER_BIN"));
 

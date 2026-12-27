@@ -15,6 +15,11 @@ const {
   makeSyntheticCheckout,
   writeFakeBin,
   writeReleaseFixture,
+  writeNodeShim,
+  createZipFromDir,
+  extractZip,
+  readZipEntry,
+  listZipEntries,
 } = require("./desktop_packaging_helpers.cjs");
 
 test("static/icons/tofu.ico is a valid multi-size PNG-compressed ICO (16/32/48/256)", () => {
@@ -64,7 +69,9 @@ test("Windows Inno Setup installer has branded HiDPI PNG banners and force-close
   const iss = fs.readFileSync(path.join(REPO_ROOT, "desktop", "windows", "Tofu.iss"), "utf8");
   assert.match(iss, /^WizardImageFile=wizard-sidebar\.png$/m);
   assert.match(iss, /^WizardSmallImageFile=wizard-small\.png$/m);
-  assert.match(iss, /^CloseApplicationsForce=yes$/m);
+  assert.match(iss, /^CloseApplications=yes$/m);
+  assert.match(iss, /^RestartApplications=no$/m);
+  assert.doesNotMatch(iss, /^CloseApplicationsForce=/m, "CloseApplicationsForce is not a valid Inno Setup [Setup] directive");
   assert.doesNotMatch(iss, /^AppMutex=/m, "AppMutex must not block [Code] force-close prompt");
   assert.match(iss, /AppUserModelID:\s*"Tofu\.Desktop\.App"/);
   assert.match(iss, /function PrepareToInstall/);
@@ -127,11 +134,33 @@ test("make build-native keeps the executable suffix on Windows multicall aliases
     const dir = path.join(work, "release");
     fs.mkdirSync(dir);
     for (const name of ["tofu", "tofu-server"]) writeFakeBin(dir, name + ".exe", 4096, name, false);
+    const hasMake = spawnSync("make", ["--version"], { encoding: "utf8" }).status === 0;
+    const makefileText = fs.readFileSync(path.join(REPO_ROOT, "Makefile"), "utf8");
+    const recipeMatch = makefileText.match(/^build-native:.*\r?\n((?:\t.*\r?\n)+)/m);
+    assert.ok(recipeMatch, "build-native recipe found in Makefile");
+    const recipeText = recipeMatch[1]
+      .split(/\r?\n/)
+      .map((line) => line.replace(/^\t/, ""))
+      .join("\n");
+    // Extract only the multicall shell block (skipping the $(CARGO) build command)
+    // and expand Make's line continuations and `$$` escaping for `bash -c`.
+    const startIdx = recipeText.indexOf("set -eu;");
+    assert.ok(startIdx >= 0, "multicall shell block found in build-native recipe");
+    const shellRecipe = recipeText
+      .slice(startIdx)
+      .replace(/\\\r?\n/g, " ")
+      .replace(/\$\$/g, "$");
     for (const pass of [1, 2]) {
-      const run = spawnSync("make", ["build-native", "CARGO=true", "CARGO_TARGET_DIR=" + work], {
-        cwd: REPO_ROOT,
-        encoding: "utf8",
-      });
+      const run = hasMake
+        ? spawnSync("make", ["build-native", "CARGO=true", "CARGO_TARGET_DIR=" + work], {
+            cwd: REPO_ROOT,
+            encoding: "utf8",
+          })
+        : spawnSync("bash", ["-c", shellRecipe], {
+            cwd: REPO_ROOT,
+            env: { ...process.env, CARGO: "true", CARGO_TARGET_DIR: work },
+            encoding: "utf8",
+          });
       assert.equal(run.status, 0, `pass ${pass}: ${run.stderr}`);
       for (const alias of ["tofu-manager", "tofu-engine", "tofu-mcp-host", "tofu-project-cli"]) {
         const target = alias === "tofu-manager" ? "tofu" : "tofu-server";
@@ -190,6 +219,8 @@ test("stage_native_bundle.sh deduplicates Windows .exe aliases cleanly", () => {
     assert.ok(filesStandalone.includes("static/icons/tofu.ico"));
     assert.ok(filesStandalone.includes("README-Windows.txt"));
     assert.ok(filesStandalone.includes("Create-Tofu-Shortcut.ps1"));
+    assert.ok(filesStandalone.includes("static/application-shell/fragments/world_workspace.html"));
+    assert.ok(!fs.existsSync(path.join(winStageStandalone, "frontend")));
     assert.equal(
       sha256File(path.join(winStageStandalone, "static/icons/tofu.ico")),
       sha256File(path.join(REPO_ROOT, "static/icons/tofu.ico")),
@@ -288,17 +319,19 @@ test("build_desktop_bundle.sh + desktop/windows/package.sh build Windows install
       `#!/usr/bin/env bash\nif [[ "\${1:-}" == "-m" ]]; then echo x86_64; else echo MINGW64_NT-10.0; fi\n`,
       { mode: 0o755 },
     );
-    fs.writeFileSync(
-      path.join(shimDir, "cygpath"),
-      `#!/usr/bin/env bash\nshift\nprintf '%s\\n' "$1"\n`,
-      { mode: 0o755 },
-    );
-    fs.writeFileSync(
+    if (process.platform !== "win32") {
+      fs.writeFileSync(
+        path.join(shimDir, "cygpath"),
+        `#!/usr/bin/env bash\nshift\nprintf '%s\\n' "$1"\n`,
+        { mode: 0o755 },
+      );
+    }
+    const helpersModule = JSON.stringify(path.join(REPO_ROOT, "tests", "desktop_packaging_helpers.cjs"));
+    writeNodeShim(
       path.join(shimDir, "powershell"),
-      `#!/usr/bin/env node
-const crypto = require("node:crypto");
-const { execFileSync } = require("node:child_process");
+      `const crypto = require("node:crypto");
 const fs = require("node:fs");
+const { createZipFromDir } = require(${helpersModule});
 const idx = process.argv.indexOf("-Command");
 const cmd = process.argv[idx + 1];
 fs.writeFileSync(${JSON.stringify(capturedPs)}, cmd);
@@ -306,18 +339,16 @@ const stage = cmd.match(/\\$stage = '([^']+)'/)[1];
 const zip = cmd.match(/\\$zip = '([^']+)'/)[1];
 const sha = cmd.match(/\\$sha = '([^']+)'/)[1];
 const name = cmd.match(/\\$name = '([^']+)'/)[1];
-execFileSync("zip", ["-qr", zip, "."], { cwd: stage });
+createZipFromDir(stage, zip);
 const digest = crypto.createHash("sha256").update(fs.readFileSync(zip)).digest("hex");
 fs.writeFileSync(sha, digest + "  " + name + "\\n");
 `,
-      { mode: 0o755 },
     );
 
     const setupOut = path.join(work, "setup output");
-    fs.writeFileSync(
+    writeNodeShim(
       path.join(shimDir, "ISCC.exe"),
-      `#!/usr/bin/env node
-const fs = require("node:fs");
+      `const fs = require("node:fs");
 const path = require("node:path");
 const args = process.argv.slice(2);
 const opt = prefix => args.find(arg => arg.startsWith(prefix)).slice(prefix.length);
@@ -327,10 +358,9 @@ if (!fs.existsSync(path.join(stage, ".tofu-prebuilt")) || !fs.existsSync(path.jo
 if (opt("/DAppVersion=") !== "0.20.0" || opt("/DTargetArch=") !== "x64compatible") process.exit(4);
 fs.copyFileSync(path.join(stage, "Tofu.exe"), path.join(opt("/O"), opt("/F") + ".exe"));
 `,
-      { mode: 0o755 },
     );
     const setupArgs = [buildScript, "--skip-build", "--bin-dir", winBins, "--out", setupOut];
-    const options = { env: { ...process.env, PATH: shimDir + ":" + process.env.PATH } };
+    const options = { env: { ...process.env, PATH: shimDir + path.delimiter + process.env.PATH } };
     execFileSync("bash", setupArgs, options);
     const setup = path.join(setupOut, "Tofu-0.20.0-windows-x86_64.exe");
     assert.ok(fs.existsSync(setup));
@@ -350,11 +380,17 @@ fs.copyFileSync(path.join(stage, "Tofu.exe"), path.join(opt("/O"), opt("/F") + "
       '#!/bin/sh\nif [ "$1" = -m ]; then echo x86_64; else echo Linux; fi\n',
       { mode: 0o755 },
     );
-    fs.copyFileSync(path.join(shimDir, "cygpath"), path.join(cross, "winepath"));
+    fs.writeFileSync(
+      path.join(cross, "winepath"),
+      process.platform === "win32"
+        ? '#!/usr/bin/env bash\nexec cygpath -w "$@"\n'
+        : `#!/usr/bin/env bash\nshift\nprintf '%s\\n' "$1"\n`,
+      { mode: 0o755 },
+    );
     fs.writeFileSync(path.join(cross, "wine"), '#!/bin/sh\nexec "$@"\n', { mode: 0o755 });
     const crossOut = path.join(work, "cross output");
     execFileSync("bash", [...setupArgs.slice(0, -1), crossOut], {
-      env: { ...options.env, PATH: cross + ":" + options.env.PATH },
+      env: { ...options.env, PATH: cross + path.delimiter + options.env.PATH },
     });
     const crossSetup = path.join(crossOut, meta.filename);
     assert.equal(sha256File(crossSetup), meta.sha256);
@@ -372,12 +408,17 @@ fs.copyFileSync(path.join(stage, "Tofu.exe"), path.join(opt("/O"), opt("/F") + "
       '#!/bin/sh\nif [ "$1" = -m ]; then echo x86_64; else echo Linux; fi\n',
       { mode: 0o755 },
     );
-    fs.copyFileSync(path.join(shimDir, "cygpath"), path.join(armShims, "winepath"));
-    fs.writeFileSync(path.join(armShims, "wine"), '#!/bin/sh\nexec "$@"\n', { mode: 0o755 });
     fs.writeFileSync(
+      path.join(armShims, "winepath"),
+      process.platform === "win32"
+        ? '#!/usr/bin/env bash\nexec cygpath -w "$@"\n'
+        : `#!/usr/bin/env bash\nshift\nprintf '%s\\n' "$1"\n`,
+      { mode: 0o755 },
+    );
+    fs.writeFileSync(path.join(armShims, "wine"), '#!/bin/sh\nexec "$@"\n', { mode: 0o755 });
+    writeNodeShim(
       path.join(armShims, "ISCC.exe"),
-      `#!/usr/bin/env node
-const fs = require("node:fs");
+      `const fs = require("node:fs");
 const path = require("node:path");
 const args = process.argv.slice(2);
 const opt = prefix => args.find(arg => arg.startsWith(prefix)).slice(prefix.length);
@@ -385,11 +426,10 @@ const stage = opt("/DStageDir=");
 if (opt("/DTargetArch=") !== "arm64") process.exit(4);
 fs.copyFileSync(path.join(stage, "Tofu.exe"), path.join(opt("/O"), opt("/F") + ".exe"));
 `,
-      { mode: 0o755 },
     );
     const armOut = path.join(work, "arm-win-out");
     execFileSync("bash", [buildScript, "--skip-build", "--bin-dir", armWinBins, "--out", armOut], {
-      env: { ...options.env, PATH: armShims + ":" + options.env.PATH },
+      env: { ...options.env, PATH: armShims + path.delimiter + options.env.PATH },
     });
     const armSetup = path.join(armOut, "Tofu-0.20.0-windows-aarch64.exe");
     assert.ok(fs.existsSync(armSetup), "ARM64 Windows installer must be named windows-aarch64");
@@ -403,7 +443,7 @@ fs.copyFileSync(path.join(stage, "Tofu.exe"), path.join(opt("/O"), opt("/F") + "
     execFileSync(
       "bash",
       [buildScript, "--portable-zip", "--skip-build", "--bin-dir", winBins, "--out", winOut],
-      { env: { ...process.env, PATH: `${shimDir}:${process.env.PATH}` } },
+      { env: { ...process.env, PATH: `${shimDir}${path.delimiter}${process.env.PATH}` } },
     );
 
     const zipPath = path.join(winOut, "Tofu-0.20.0-windows-x86_64.zip");
@@ -440,7 +480,7 @@ fs.copyFileSync(path.join(stage, "Tofu.exe"), path.join(opt("/O"), opt("/F") + "
 
     const unpacked = path.join(work, "unpacked");
     fs.mkdirSync(unpacked);
-    execFileSync("unzip", ["-q", zipPath, "-d", unpacked]);
+    extractZip(zipPath, unpacked);
     const zipFiles = walkFiles(unpacked);
     for (const req of [
       "Tofu.exe",
@@ -505,16 +545,14 @@ fs.copyFileSync(path.join(stage, "Tofu.exe"), path.join(opt("/O"), opt("/F") + "
         "--out",
         winOutMulticall,
       ],
-      { env: { ...process.env, PATH: `${shimDir}:${process.env.PATH}` } },
+      { env: { ...process.env, PATH: `${shimDir}${path.delimiter}${process.env.PATH}` } },
     );
     const unpackedMulticall = path.join(work, "unpacked-multicall");
     fs.mkdirSync(unpackedMulticall);
-    execFileSync("unzip", [
-      "-q",
+    extractZip(
       path.join(winOutMulticall, "Tofu-0.20.0-windows-x86_64.zip"),
-      "-d",
       unpackedMulticall,
-    ]);
+    );
     const exesMulticall = walkFiles(unpackedMulticall).filter((f) => f.endsWith(".exe"));
     assert.equal(exesMulticall.length, Object.keys(sizes).length - 1);
     const linksMulticall = parseHardlinks(
@@ -530,7 +568,7 @@ fs.copyFileSync(path.join(stage, "Tofu.exe"), path.join(opt("/O"), opt("/F") + "
       const run = spawnSync(
         "bash",
         [buildScript, "--skip-build", "--bin-dir", winBinsMulticall, "--out", wrong],
-        { env: { ...process.env, PATH: `${shimDir}:${process.env.PATH}` }, encoding: "utf8" },
+        { env: { ...process.env, PATH: `${shimDir}${path.delimiter}${process.env.PATH}` }, encoding: "utf8" },
       );
       assert.notEqual(run.status, 0, kind);
       assert.match(run.stderr, /PE.*tofu-fabric\.exe/);
@@ -551,11 +589,7 @@ fs.copyFileSync(path.join(stage, "Tofu.exe"), path.join(opt("/O"), opt("/F") + "
       release,
     ]);
     const slot = JSON.parse(
-      execFileSync(
-        "unzip",
-        ["-p", path.join(release, "tofu-0.20.0-windows-x86_64.zip"), "release-slot.json"],
-        { encoding: "utf8" },
-      ),
+      readZipEntry(path.join(release, "tofu-0.20.0-windows-x86_64.zip"), "release-slot.json").toString("utf8"),
     );
     const { artifact } = JSON.parse(
       fs.readFileSync(path.join(release, "platform-windows-x86_64.json"), "utf8"),
@@ -569,13 +603,7 @@ fs.copyFileSync(path.join(stage, "Tofu.exe"), path.join(opt("/O"), opt("/F") + "
       sha256: sha256File(path.join(winBins, "tofu-manager.exe")),
     });
     assert.deepEqual(artifact.binaries, slot.binaries);
-    const releaseZipList = execFileSync(
-      "unzip",
-      ["-Z1", path.join(release, "tofu-0.20.0-windows-x86_64.zip")],
-      { encoding: "utf8" },
-    )
-      .split("\n")
-      .filter(Boolean);
+    const releaseZipList = [...listZipEntries(path.join(release, "tofu-0.20.0-windows-x86_64.zip")).keys()];
     assert.ok(releaseZipList.includes(".tofu-prebuilt"), "release ZIP must include .tofu-prebuilt");
 
     const splitFeOut = path.join(work, "split-fe");
@@ -615,11 +643,7 @@ fs.copyFileSync(path.join(stage, "Tofu.exe"), path.join(opt("/O"), opt("/F") + "
       [],
     );
     const splitSlot = JSON.parse(
-      execFileSync(
-        "unzip",
-        ["-p", path.join(splitPlatOut, "tofu-0.20.0-windows-x86_64.zip"), "release-slot.json"],
-        { encoding: "utf8" },
-      ),
+      readZipEntry(path.join(splitPlatOut, "tofu-0.20.0-windows-x86_64.zip"), "release-slot.json").toString("utf8"),
     );
     assert.equal(splitSlot.frontend_sha256, feMeta.artifact.sha256);
     const mergedDir = path.join(work, "split-merged");

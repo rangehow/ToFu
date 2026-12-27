@@ -26,6 +26,13 @@ fn bilingual_splash_html_embeds_brand_icon_and_escapes_version() {
     assert!(en.contains("Preparing local workspace"));
     assert!(en.contains("Auto-Switch Free Port & Start"));
 
+    // Handoff resilience: bfcache restores and missed cross-origin redirects must
+    // never leave a splash page polling a retired server forever.
+    assert!(zh.contains("window.addEventListener(\"pageshow\""));
+    assert!(zh.contains("failCount >= 30"));
+    assert!(zh.contains("本地服务连接已断开"));
+    assert!(zh.contains("window.close()"));
+
     let workspace_geometry = compute_surface_geometry(
         SurfaceKind::Workspace,
         Some(WorkArea {

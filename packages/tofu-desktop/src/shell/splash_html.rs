@@ -33,6 +33,11 @@ pub fn render_splash_html(lang: DesktopLang, version: &str, csrf_token: &str) ->
         "Workspace ready — opening now…"
     };
     let open_now_btn = if zh { "立即打开" } else { "Open Workspace" };
+    let offline_msg = if zh {
+        "本地服务连接已断开，正在尝试恢复或自动进入工作台…"
+    } else {
+        "Startup service connection lost — retrying or reopening the workspace…"
+    };
     let retry_btn = if zh { "重试启动" } else { "Retry Startup" };
     let auto_port_btn = if zh {
         "自动切换空闲端口启动"
@@ -496,15 +501,19 @@ pre {{
 (function () {{
   const TOKEN = "{safe_token}";
   const READY_MSG = {ready_msg_js};
+  const OPEN_NOW_LABEL = {open_now_label};
   const COPY_LABEL = {copy_diag_js};
   const COPIED_LABEL = {copied_js};
   const SUBTITLE_DEFAULT = {subtitle_js};
+  const OFFLINE_MSG = {offline_msg_js};
   const ZH_UI = (document.documentElement.lang || "").toLowerCase().indexOf("zh") === 0;
   const pct = [22, 48, 76, 94];
   let lastDiag = "";
   let navigated = false;
   let lastPhase = "";
   let phaseStartedAt = Date.now();
+  let lastTargetUrl = "";
+  let failCount = 0;
 
   const barFill = document.getElementById("bar-fill");
   const portPill = document.getElementById("port-pill");
@@ -607,6 +616,7 @@ pre {{
       document.body.classList.remove("is-error");
       document.body.classList.add("is-ready");
       if (state.targetUrl) {{
+        lastTargetUrl = state.targetUrl;
         openLink.href = state.targetUrl;
       }}
       readyMsg.textContent = READY_MSG;
@@ -614,6 +624,16 @@ pre {{
       if (!navigated && state.targetUrl) {{
         navigated = true;
         setTimeout(() => {{ window.location.replace(state.targetUrl); }}, 180);
+        setTimeout(() => {{
+          // If this document is still alive seconds later, cross-origin
+          // navigation from an --app window was blocked or diverted to a
+          // separate tab/window. Close the orphan splash window if possible,
+          // and leave a working "Open Workspace" link instead of a dead page.
+          try {{ window.close(); }} catch (_) {{}}
+          document.body.classList.add("is-ready");
+          subtitleEl.textContent = READY_MSG;
+          openLink.textContent = OPEN_NOW_LABEL;
+        }}, 3000);
       }}
       return;
     }}
@@ -641,29 +661,52 @@ pre {{
   async function poll() {{
     const ctrl = new AbortController();
     const timer = setTimeout(() => {{ ctrl.abort(); }}, 3000);
+    let delay = 220;
     try {{
       const res = await fetch("/status.json", {{ cache: "no-store", signal: ctrl.signal }});
       if (res.ok) {{
         const data = await res.json();
+        failCount = 0;
         render(data);
         if (data.phase === "ready") {{
           return;
         }}
+      }} else {{
+        failCount += 1;
       }}
     }} catch (_) {{
+      failCount += 1;
     }} finally {{
       clearTimeout(timer);
     }}
-    setTimeout(poll, 220);
+    if (failCount >= 30) {{
+      if (lastTargetUrl) {{
+        window.location.replace(lastTargetUrl);
+        return;
+      }}
+      detailText.textContent = OFFLINE_MSG;
+      detailElapsed.textContent = "";
+      delay = 1500;
+    }} else if (failCount > 10) {{
+      delay = 1000;
+    }}
+    setTimeout(poll, delay);
   }}
+  window.addEventListener("pageshow", (ev) => {{
+    if (ev.persisted && lastTargetUrl) {{
+      window.location.replace(lastTargetUrl);
+    }}
+  }});
   poll();
 }})();
 </script>
 </body>
 </html>"##,
         ready_msg_js = serde_json::to_string(ready_msg).unwrap_or_else(|_| "\"\"".into()),
+        open_now_label = serde_json::to_string(open_now_btn).unwrap_or_else(|_| "\"\"".into()),
         copy_diag_js = serde_json::to_string(copy_diag_btn).unwrap_or_else(|_| "\"\"".into()),
         copied_js = serde_json::to_string(copied_label).unwrap_or_else(|_| "\"\"".into()),
         subtitle_js = serde_json::to_string(subtitle).unwrap_or_else(|_| "\"\"".into()),
+        offline_msg_js = serde_json::to_string(offline_msg).unwrap_or_else(|_| "\"\"".into()),
     )
 }
